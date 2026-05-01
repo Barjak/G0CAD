@@ -100,6 +100,12 @@ public:
 
     void updateGeometryColor(const GeoListFacade& geolistfacade, bool issketchinvalid);
 
+    /// Re-emit per-vertex point marker indices from the cached classification.
+    /// Use after the marker bitmap size changes (zoom / pixel-scale events) so
+    /// the unconnected-endpoint markers stay in sync without requiring a full
+    /// geometry recolor.
+    void applyPointMarkers();
+
     void updateGeometryLayersConfiguration();
 
     /** @name coin nodes creation*/
@@ -122,6 +128,10 @@ private:
     EditModeScenegraphNodes& editModeScenegraphNodes;
 
     CoinMapping& coinMapping;
+
+    // Per-layer cache: true at index i if PointSet[layer]'s i-th vertex is an
+    // unconnected sketch endpoint and should render as an unfilled circle.
+    std::vector<std::vector<bool>> unconnectedEndpointFlags;
 };
 
 

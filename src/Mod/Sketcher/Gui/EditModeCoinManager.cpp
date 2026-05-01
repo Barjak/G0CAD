@@ -2213,11 +2213,11 @@ void EditModeCoinManager::updateInventorNodeSizes()
     for (int l = 0; l < geometryLayerParameters.getCoinLayerCount(); l++) {
         editModeScenegraphNodes.PointsDrawStyle[l]->pointSize = 8
             * drawingParameters.pixelScalingFactor;
-        editModeScenegraphNodes.PointSet[l]->markerIndex = Gui::Inventor::MarkerBitmaps::getMarkerIndex(
-            "CIRCLE_FILLED",
-            drawingParameters.markerSize
-        );
     }
+    // Re-emit per-vertex marker indices at the new bitmap size, preserving
+    // the unconnected-endpoint vs. connected classification cached during the
+    // last updateGeometryColor pass.
+    pEditModeGeometryCoinManager->applyPointMarkers();
 
     editModeScenegraphNodes.OriginPointDrawStyle->pointSize = 8
         * drawingParameters.pixelScalingFactor;

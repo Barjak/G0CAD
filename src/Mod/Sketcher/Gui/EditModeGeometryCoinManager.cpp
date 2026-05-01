@@ -21,6 +21,7 @@
 
 #include <FCConfig.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <Inventor/SbVec3f.h>
@@ -224,11 +225,18 @@ void EditModeGeometryCoinManager::updateGeometryColor(
         SbVec3f(0, 0, viewOrientationFactor * drawingParameters.zRootPoint)
     );
 
+    if (static_cast<int>(unconnectedEndpointFlags.size())
+        != geometryLayerParameters.getCoinLayerCount()) {
+        unconnectedEndpointFlags.assign(geometryLayerParameters.getCoinLayerCount(), {});
+    }
+
     for (auto l = 0; l < geometryLayerParameters.getCoinLayerCount(); l++) {
         float x, y, z;
         int PtNum = editModeScenegraphNodes.PointsMaterials[l]->diffuseColor.getNum();
         SbColor* pcolor = editModeScenegraphNodes.PointsMaterials[l]->diffuseColor.startEditing();
         SbVec3f* pverts = editModeScenegraphNodes.PointsCoordinate[l]->point.startEditing();
+
+        unconnectedEndpointFlags[l].assign(PtNum, false);
 
         // colors of the point set
         for (int i = 0; i < PtNum; i++) {
@@ -239,6 +247,10 @@ void EditModeGeometryCoinManager::updateGeometryColor(
             int GeoId = coinMapping.getPointGeoId(i, l);
             Sketcher::PointPos PosId = coinMapping.getPointPosId(i, l);
             bool isExternal = GeoId < -1;
+            bool isEndpointPos = (PosId == Sketcher::PointPos::start
+                                  || PosId == Sketcher::PointPos::end);
+            unconnectedEndpointFlags[l][i] =
+                isEndpointPos && !isExternal && !isCoincident(GeoId, PosId);
 
             if (isExternal) {
                 if (isCoincident(GeoId, PosId) && !issketchinvalid) {
@@ -611,6 +623,38 @@ void EditModeGeometryCoinManager::updateGeometryColor(
     editModeScenegraphNodes.OriginPointMaterialOccluded->diffuseColor.setValue(
         editModeScenegraphNodes.OriginPointMaterial->diffuseColor[0]
     );
+
+    applyPointMarkers();
+}
+
+void EditModeGeometryCoinManager::applyPointMarkers()
+{
+    const int filledIdx = Gui::Inventor::MarkerBitmaps::getMarkerIndex(
+        "CIRCLE_FILLED",
+        drawingParameters.markerSize
+    );
+    const int lineIdx = Gui::Inventor::MarkerBitmaps::getMarkerIndex(
+        "CIRCLE_LINE",
+        drawingParameters.markerSize
+    );
+
+    const size_t layers = std::min(unconnectedEndpointFlags.size(),
+                                   editModeScenegraphNodes.PointSet.size());
+    for (size_t l = 0; l < layers; ++l) {
+        auto& flags = unconnectedEndpointFlags[l];
+        auto* set = editModeScenegraphNodes.PointSet[l];
+        const int n = static_cast<int>(flags.size());
+        if (n == 0) {
+            set->markerIndex = filledIdx;
+            continue;
+        }
+        set->markerIndex.setNum(n);
+        int32_t* idx = set->markerIndex.startEditing();
+        for (int i = 0; i < n; ++i) {
+            idx[i] = flags[i] ? lineIdx : filledIdx;
+        }
+        set->markerIndex.finishEditing();
+    }
 }
 
 void EditModeGeometryCoinManager::updateGeometryLayersConfiguration()
