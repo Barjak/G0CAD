@@ -1760,6 +1760,8 @@ void EditModeConstraintCoinManager::updateConstraintColor(
         static_cast<int>(constraints.size())
     );
 
+    const SbColor bgColor = DrawingParameters::sketchBackgroundColor();
+
     // colors of the constraints
     for (int i = 0; i < maxNumberOfConstraints; i++) {
         auto* s = static_cast<SoSeparator*>(editModeScenegraphNodes.constrGroup->getChild(i));
@@ -1861,14 +1863,35 @@ void EditModeConstraintCoinManager::updateConstraintColor(
             }
         }
         else if (ViewProviderSketchCoinAttorney::isConstraintPreselected(viewProvider, i)) {
+            // Compute the would-be base color so the preselect highlight can
+            // contrast against it (rather than the static yellow PreselectColor).
+            bool isActive = ViewProviderSketchCoinAttorney::isConstraintActiveInSketch(
+                viewProvider, constraint);
+            SbColor baseColor;
+            if (hasDatumLabel) {
+                baseColor = isActive
+                    ? ViewProviderSketchCoinAttorney::constraintHasExpression(viewProvider, i)
+                        ? drawingParameters.ExprBasedConstrDimColor
+                        : (constraint->isDriving ? drawingParameters.ConstrDimColor
+                                                 : drawingParameters.NonDrivingConstrDimColor)
+                    : drawingParameters.DeactivatedConstrDimColor;
+            }
+            else {
+                baseColor = isActive
+                    ? (constraint->isDriving ? drawingParameters.ConstrDimColor
+                                             : drawingParameters.NonDrivingConstrDimColor)
+                    : drawingParameters.DeactivatedConstrDimColor;
+            }
+            const SbColor preselectColor =
+                DrawingParameters::contrastiveColor(baseColor, bgColor);
             if (hasDatumLabel) {
                 auto* l = static_cast<SoDatumLabel*>(
                     s->getChild(static_cast<int>(ConstraintNodePosition::DatumLabelIndex))
                 );
-                l->textColor = SketcherGui::DrawingParameters::PreselectColor;
+                l->textColor = preselectColor;
             }
             else if (hasMaterial) {
-                m->diffuseColor = SketcherGui::DrawingParameters::PreselectColor;
+                m->diffuseColor = preselectColor;
             }
         }
         else {
@@ -3053,20 +3076,26 @@ QColor EditModeConstraintCoinManager::constrColor(int constraintId)
         constraints[constraintId]
     );
 
-    if (ViewProviderSketchCoinAttorney::isConstraintPreselected(viewProvider, constraintId)) {
-        return toQColor(SketcherGui::DrawingParameters::PreselectColor);
-    }
     if (ViewProviderSketchCoinAttorney::isConstraintSelected(viewProvider, constraintId)) {
-        return toQColor(SketcherGui::DrawingParameters::SelectColor);
-    }
-    if (!isActive) {
-        return toQColor(SketcherGui::DrawingParameters::DeactivatedConstrDimColor);
-    }
-    if (!constraints[constraintId]->isDriving) {
-        return toQColor(SketcherGui::DrawingParameters::NonDrivingConstrDimColor);
+        return toQColor(drawingParameters.SelectColor);
     }
 
-    return toQColor(SketcherGui::DrawingParameters::ConstrIcoColor);
+    SbColor baseColor;
+    if (!isActive) {
+        baseColor = drawingParameters.DeactivatedConstrDimColor;
+    }
+    else if (!constraints[constraintId]->isDriving) {
+        baseColor = drawingParameters.NonDrivingConstrDimColor;
+    }
+    else {
+        baseColor = drawingParameters.ConstrIcoColor;
+    }
+
+    if (ViewProviderSketchCoinAttorney::isConstraintPreselected(viewProvider, constraintId)) {
+        return toQColor(DrawingParameters::contrastiveColor(
+            baseColor, DrawingParameters::sketchBackgroundColor()));
+    }
+    return toQColor(baseColor);
 }
 
 int EditModeConstraintCoinManager::constrColorPriority(int constraintId)

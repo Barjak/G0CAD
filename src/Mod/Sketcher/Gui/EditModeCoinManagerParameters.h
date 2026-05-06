@@ -179,6 +179,20 @@ struct DrawingParameters
         color = Base::Color(static_cast<uint32_t>(colorLong));
         CrossColorV = SbColor(color.r, color.g, color.b);
     }
+
+    /// Mean of the four 3D-view background gradient corners from
+    /// User parameter:BaseApp/Preferences/View. Used as the second reference
+    /// color for the contrastive preselect highlight so the highlight color
+    /// stays distinct from the canvas in addition to the geometry it overlays.
+    static SbColor sketchBackgroundColor();
+
+    /// Returns a color chosen to be visually distant from `base` while also
+    /// remaining distinguishable from `bg`. Hue is rotated 180 degrees from
+    /// `base` (or from `bg` when `base` is grayscale, magenta when both are).
+    /// Saturation is forced to 1. Value is the midpoint of base and bg in
+    /// luma, clamped into a chromatic mid-range so the hue actually shows
+    /// (v=0 / v=1 collapse to black/white regardless of hue).
+    static SbColor contrastiveColor(const SbColor& base, const SbColor& bg);
 };
 
 /** @brief      Struct for storing references to the scenegraph nodes necessary for geometry layers

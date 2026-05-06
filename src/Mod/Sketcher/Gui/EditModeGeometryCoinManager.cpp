@@ -201,6 +201,10 @@ void EditModeGeometryCoinManager::updateGeometryColor(
         viewProvider
     );
 
+    // Reference color for the contrastive preselect: ensures the highlight
+    // stays visible against the canvas in addition to the geometry it overlays.
+    const SbColor bgColor = DrawingParameters::sketchBackgroundColor();
+
     // Update Colors
 
     SbColor* crosscolorH = editModeScenegraphNodes.RootCrossHMaterials->diffuseColor.startEditing();
@@ -210,7 +214,9 @@ void EditModeGeometryCoinManager::updateGeometryColor(
     // Origin point
     auto preselectcross = ViewProviderSketchCoinAttorney::getPreselectCross(viewProvider);
     if (preselectcross == 0) {  // 0 means the RootPoint is preselected
-        editModeScenegraphNodes.OriginPointMaterial->diffuseColor = drawingParameters.PreselectColor;
+        editModeScenegraphNodes.OriginPointMaterial->diffuseColor =
+            DrawingParameters::contrastiveColor(
+                drawingParameters.FullyConstraintElementColor, bgColor);
     }
     else {
         editModeScenegraphNodes.OriginPointMaterial->diffuseColor
@@ -391,14 +397,20 @@ void EditModeGeometryCoinManager::updateGeometryColor(
         MultiFieldId preselectpointmfid;
 
         if (preselectcross == 0) {
-            editModeScenegraphNodes.OriginPointMaterial->diffuseColor = drawingParameters.PreselectColor;
+            editModeScenegraphNodes.OriginPointMaterial->diffuseColor =
+                DrawingParameters::contrastiveColor(
+                    drawingParameters.FullyConstraintElementColor, bgColor);
         }
         else if (preselectpoint != -1) {
             preselectpointmfid = coinMapping.getIndexLayer(preselectpoint);
             if (MultiFieldId::Invalid != preselectpointmfid && preselectpointmfid.layerId == l
                 && preselectpointmfid.fieldIndex < PtNum) {
 
-                pcolor[preselectpointmfid.fieldIndex] = drawingParameters.PreselectColor;
+                // The cascade above already wrote this vertex's base color;
+                // transform it so the highlight contrasts against both the
+                // base and the canvas background.
+                pcolor[preselectpointmfid.fieldIndex] = DrawingParameters::contrastiveColor(
+                    pcolor[preselectpointmfid.fieldIndex], bgColor);
 
                 raisePoint(
                     pverts[preselectpointmfid.fieldIndex],
@@ -417,6 +429,7 @@ void EditModeGeometryCoinManager::updateGeometryColor(
              layerId = l,
              &coinMapping = coinMapping,
              drawingParameters = this->drawingParameters,
+             bgColor,
              raisePoint,
              viewOrientationFactor](const int i) {
                 auto pointindex = coinMapping.getIndexLayer(i);
@@ -430,7 +443,8 @@ void EditModeGeometryCoinManager::updateGeometryColor(
                 if (layerId == pointindex.layerId && pointindex.fieldIndex >= 0
                     && pointindex.fieldIndex < PtNum) {
                     pcolor[pointindex.fieldIndex] = (preselectpointmfid == pointindex)
-                        ? drawingParameters.PreselectSelectedColor
+                        ? DrawingParameters::contrastiveColor(
+                              drawingParameters.SelectColor, bgColor)
                         : drawingParameters.SelectColor;
 
                     raisePoint(
@@ -495,86 +509,67 @@ void EditModeGeometryCoinManager::updateGeometryColor(
                 bool constrainedElement = isFullyConstraintElement(GeoId);
                 bool isExternal = GeoId < -1;
 
-                if (selected || preselected) {
-                    color[i] = selected ? (preselected ? drawingParameters.PreselectSelectedColor
-                                                       : drawingParameters.SelectColor)
-                                        : drawingParameters.PreselectColor;
-
-                    for (int k = j; j < k + indexes; j++) {
-                        verts[j].getValue(x, y, z);
-                        verts[j] = SbVec3f(x, y, viewOrientationFactor * drawingParameters.zHighLine);
-                    }
-                }
-                else if (isExternal) {
+                // Compute the base (non-highlight) color for this curve so the
+                // preselect path can produce a color contrastive against it.
+                SbColor baseColor = drawingParameters.CurveColor;
+                float zCurve = viewOrientationFactor * zNormLine;
+                if (isExternal) {
                     auto geom = geolistfacade.getGeometryFacadeFromGeoId(GeoId);
                     std::unique_ptr<Part::Geometry> geomCopy(geom->clone());
                     // The ExternalGeometryFacade is not the owner of the geometry
                     auto egf = ExternalGeometryFacade::getFacade(geomCopy.get());
                     auto ref = egf->getRef();
                     if (egf->testFlag(ExternalGeometryExtension::Missing)) {
-                        color[i] = drawingParameters.InvalidSketchColor;
+                        baseColor = drawingParameters.InvalidSketchColor;
                     }
                     else {
-                        color[i] = egf->testFlag(ExternalGeometryExtension::Defining)
+                        baseColor = egf->testFlag(ExternalGeometryExtension::Defining)
                             ? drawingParameters.CurveExternalDefiningColor
                             : drawingParameters.CurveExternalColor;
                     }
-                    for (int k = j; j < k + indexes; j++) {
-                        verts[j].getValue(x, y, z);
-                        verts[j] = SbVec3f(x, y, viewOrientationFactor * zExtLine);
-                    }
+                    zCurve = viewOrientationFactor * zExtLine;
+                }
+                else if (issketchinvalid) {
+                    baseColor = drawingParameters.InvalidSketchColor;
+                }
+                else if (geometryLayerParameters.isConstructionSubLayer(t)) {
+                    baseColor = constrainedElement
+                        ? drawingParameters.FullyConstraintConstructionElementColor
+                        : drawingParameters.CurveDraftColor;
+                    zCurve = viewOrientationFactor * zConstrLine;
+                }
+                else if (geometryLayerParameters.isInternalSubLayer(t)) {
+                    baseColor = constrainedElement
+                        ? drawingParameters.FullyConstraintInternalAlignmentColor
+                        : drawingParameters.InternalAlignedGeoColor;
+                    zCurve = viewOrientationFactor * zConstrLine;
                 }
                 else {
-                    if (issketchinvalid) {
-                        color[i] = drawingParameters.InvalidSketchColor;
-
-                        for (int k = j; j < k + indexes; j++) {
-                            verts[j].getValue(x, y, z);
-                            verts[j] = SbVec3f(x, y, viewOrientationFactor * zNormLine);
-                        }
+                    if (sketchFullyConstrained) {
+                        baseColor = drawingParameters.FullyConstrainedColor;
                     }
-                    else if (geometryLayerParameters.isConstructionSubLayer(t)) {
-                        if (constrainedElement) {
-                            color[i] = drawingParameters.FullyConstraintConstructionElementColor;
-                        }
-                        else {
-                            color[i] = drawingParameters.CurveDraftColor;
-                        }
-
-                        for (int k = j; j < k + indexes; j++) {
-                            verts[j].getValue(x, y, z);
-                            verts[j] = SbVec3f(x, y, viewOrientationFactor * zConstrLine);
-                        }
-                    }
-                    else if (geometryLayerParameters.isInternalSubLayer(t)) {
-                        if (constrainedElement) {
-                            color[i] = drawingParameters.FullyConstraintInternalAlignmentColor;
-                        }
-                        else {
-                            color[i] = drawingParameters.InternalAlignedGeoColor;
-                        }
-
-                        for (int k = j; j < k + indexes; j++) {
-                            verts[j].getValue(x, y, z);
-                            verts[j] = SbVec3f(x, y, viewOrientationFactor * zConstrLine);
-                        }
+                    else if (constrainedElement) {
+                        baseColor = drawingParameters.FullyConstraintElementColor;
                     }
                     else {
-                        if (sketchFullyConstrained) {
-                            color[i] = drawingParameters.FullyConstrainedColor;
-                        }
-                        else if (constrainedElement) {
-                            color[i] = drawingParameters.FullyConstraintElementColor;
-                        }
-                        else {
-                            color[i] = drawingParameters.CurveColor;
-                        }
-
-                        for (int k = j; j < k + indexes; j++) {
-                            verts[j].getValue(x, y, z);
-                            verts[j] = SbVec3f(x, y, viewOrientationFactor * zNormLine);
-                        }
+                        baseColor = drawingParameters.CurveColor;
                     }
+                }
+
+                if (selected || preselected) {
+                    SbColor referenceColor = selected ? drawingParameters.SelectColor : baseColor;
+                    color[i] = preselected
+                        ? DrawingParameters::contrastiveColor(referenceColor, bgColor)
+                        : referenceColor;
+                    zCurve = viewOrientationFactor * drawingParameters.zHighLine;
+                }
+                else {
+                    color[i] = baseColor;
+                }
+
+                for (int k = j; j < k + indexes; j++) {
+                    verts[j].getValue(x, y, z);
+                    verts[j] = SbVec3f(x, y, zCurve);
                 }
             }
 
@@ -589,7 +584,8 @@ void EditModeGeometryCoinManager::updateGeometryColor(
                 crosscolorH[0] = drawingParameters.SelectColor;
             }
             else if (preselectcross == 1) {  // cross only in layer 0
-                crosscolorH[0] = drawingParameters.PreselectColor;
+                crosscolorH[0] = DrawingParameters::contrastiveColor(
+                    drawingParameters.CrossColorH, bgColor);
             }
             else {
                 crosscolorH[0] = drawingParameters.CrossColorH;
@@ -599,7 +595,8 @@ void EditModeGeometryCoinManager::updateGeometryColor(
                 crosscolorV[0] = drawingParameters.SelectColor;
             }
             else if (preselectcross == 2) {
-                crosscolorV[0] = drawingParameters.PreselectColor;
+                crosscolorV[0] = DrawingParameters::contrastiveColor(
+                    drawingParameters.CrossColorV, bgColor);
             }
             else {
                 crosscolorV[0] = drawingParameters.CrossColorV;
