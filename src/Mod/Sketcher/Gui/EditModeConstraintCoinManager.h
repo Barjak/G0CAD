@@ -80,8 +80,11 @@ using GeoListFacade = Sketcher::GeoListFacade;
  */
 class SketcherGuiExport EditModeConstraintCoinManager
 {
-private:
-    /// Coin Node indices for constraints
+public:
+    /// Coin Node indices within each constraint's SoSeparator child of
+    /// constrGroup. Public so other parts of the SketcherGui (e.g. the
+    /// preselect glow overlay) can read translation positions out of the
+    /// constraint scenegraph without re-encoding the layout.
     enum class ConstraintNodePosition
     {
         MaterialIndex = 0,

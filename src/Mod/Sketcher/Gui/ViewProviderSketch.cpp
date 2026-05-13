@@ -5384,6 +5384,20 @@ void ViewProviderSketch::executeOnSelectionPointSet(
         operation(v);
 }
 
+void ViewProviderSketch::executeOnSelectionCurveSet(
+    std::function<void(const int)>&& operation) const
+{
+    for (const auto v : selection.SelCurvSet)
+        operation(v);
+}
+
+void ViewProviderSketch::executeOnSelectionConstraintSet(
+    std::function<void(const int)>&& operation) const
+{
+    for (const auto v : selection.SelConstraintSet)
+        operation(v);
+}
+
 bool ViewProviderSketch::isInEditMode() const
 {
     return editCoinManager != nullptr;

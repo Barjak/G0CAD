@@ -312,6 +312,18 @@ public:
     void updateColor(const GeoListFacade& geolistfacade);  // overload to be used with temporal geometry.
     //@}
 
+    /// Repopulate the preselect glow overlay so the wide purple aura tracks
+    /// the currently preselected curve / point / origin / cross axis. Called
+    /// from updateColor; safe to call when nothing is preselected (clears the
+    /// overlay buffers, which renders to nothing).
+    void updatePreselectGlow();
+
+    /// Repopulate the persistent selection glow overlay so every currently
+    /// selected curve / point / constraint shows a fainter purple aura
+    /// (~20% as opaque as the preselect glow). Called from updateColor; safe
+    /// to call when nothing is selected (clears the overlay buffers).
+    void updateSelectionGlow();
+
     /** @name change constraints selectability*/
     //@{
     void setConstraintSelectability(bool enabled = true);

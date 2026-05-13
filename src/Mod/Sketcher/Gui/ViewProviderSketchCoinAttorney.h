@@ -124,6 +124,16 @@ private:
         std::function<void(const int)>&& operation
     );
 
+    static inline void executeOnSelectionCurveSet(
+        const ViewProviderSketch& vp,
+        std::function<void(const int)>&& operation
+    );
+
+    static inline void executeOnSelectionConstraintSet(
+        const ViewProviderSketch& vp,
+        std::function<void(const int)>&& operation
+    );
+
     friend class EditModeCoinManager;
     friend class EditModeConstraintCoinManager;
     friend class EditModeGeometryCoinManager;
@@ -308,6 +318,22 @@ inline void ViewProviderSketchCoinAttorney::executeOnSelectionPointSet(
 )
 {
     vp.executeOnSelectionPointSet(std::move(operation));
+}
+
+inline void ViewProviderSketchCoinAttorney::executeOnSelectionCurveSet(
+    const ViewProviderSketch& vp,
+    std::function<void(const int)>&& operation
+)
+{
+    vp.executeOnSelectionCurveSet(std::move(operation));
+}
+
+inline void ViewProviderSketchCoinAttorney::executeOnSelectionConstraintSet(
+    const ViewProviderSketch& vp,
+    std::function<void(const int)>&& operation
+)
+{
+    vp.executeOnSelectionConstraintSet(std::move(operation));
 }
 
 }  // namespace SketcherGui

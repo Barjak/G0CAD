@@ -528,6 +528,42 @@ struct EditModeScenegraphNodes
     SoGroup* infoGroup;
     SoDrawStyle* InformationDrawStyle;
     //@}
+
+    /** @name Preselect glow overlay
+     * A wide, semi-transparent purple aura drawn behind the preselected
+     * line / point so the highlight reads at a glance even when the
+     * contrastive foreground color is similar to nearby geometry. The
+     * coordinate buffers are populated only while something is preselected;
+     * empty buffers render nothing.
+     */
+    //@{
+    SoSeparator* PreselectGlowGroup;
+    SoMaterial* PreselectGlowMaterial;
+    SoDrawStyle* PreselectGlowLineDrawStyle;
+    SoCoordinate3* PreselectGlowLineCoordinate;
+    SoLineSet* PreselectGlowLineSet;
+    SoDrawStyle* PreselectGlowPointDrawStyle;
+    SoCoordinate3* PreselectGlowPointCoordinate;
+    SoMarkerSet* PreselectGlowPointSet;
+    //@}
+
+    /** @name Selection glow overlay
+     * Same shape as the preselect glow but persistent: every currently
+     * selected curve / point / constraint gets a fainter purple aura
+     * (transparency ~0.9 vs 0.5 for the preselect glow), so the selection is
+     * visible at a glance and a hover still reads as brighter. The coordinate
+     * buffers are populated on every updateColor() pass and cleared between.
+     */
+    //@{
+    SoSeparator* SelectionGlowGroup;
+    SoMaterial* SelectionGlowMaterial;
+    SoDrawStyle* SelectionGlowLineDrawStyle;
+    SoCoordinate3* SelectionGlowLineCoordinate;
+    SoLineSet* SelectionGlowLineSet;
+    SoDrawStyle* SelectionGlowPointDrawStyle;
+    SoCoordinate3* SelectionGlowPointCoordinate;
+    SoMarkerSet* SelectionGlowPointSet;
+    //@}
 };
 
 /** @brief      Helper struct containing index conversions (mappings) between

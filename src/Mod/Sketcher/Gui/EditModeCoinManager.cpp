@@ -58,6 +58,7 @@
 
 #include "EditModeCoinManager.h"
 #include "EditModeConstraintCoinManager.h"
+#include "SoZoomTranslation.h"
 #include "EditModeGeometryCoinConverter.h"
 #include "EditModeGeometryCoinManager.h"
 #include "EditModeInformationOverlayCoinConverter.h"
@@ -1694,6 +1695,9 @@ void EditModeCoinManager::updateColor(const GeoListFacade& geolistfacade)
 
     pEditModeGeometryCoinManager->updateGeometryColor(geolistfacade, sketchinvalid);
 
+    updatePreselectGlow();
+    updateSelectionGlow();
+
     // update constraint color
 
     auto constraints = ViewProviderSketchCoinAttorney::getConstraints(viewProvider);
@@ -1703,6 +1707,288 @@ void EditModeCoinManager::updateColor(const GeoListFacade& geolistfacade)
     }
 
     pEditModeConstraintCoinManager->updateConstraintColor(constraints);
+}
+
+void EditModeCoinManager::updatePreselectGlow()
+{
+    auto* lineCoord = editModeScenegraphNodes.PreselectGlowLineCoordinate;
+    auto* lineSet = editModeScenegraphNodes.PreselectGlowLineSet;
+    auto* pointCoord = editModeScenegraphNodes.PreselectGlowPointCoordinate;
+
+    // Default to empty - renders nothing.
+    lineCoord->point.setNum(0);
+    lineSet->numVertices.setNum(0);
+    pointCoord->point.setNum(0);
+
+    const float vof = static_cast<float>(
+        ViewProviderSketchCoinAttorney::getViewOrientationFactor(viewProvider));
+    // Place the glow slightly behind highlighted geometry so the contrastive
+    // foreground line/point draws on top of the aura.
+    const float glowZ = vof * (drawingParameters.zHighLine - 0.0005f);
+
+    const int preselectPoint = ViewProviderSketchCoinAttorney::getPreselectPoint(viewProvider);
+    const int preselectCurve = ViewProviderSketchCoinAttorney::getPreselectCurve(viewProvider);
+    const int preselectCross = ViewProviderSketchCoinAttorney::getPreselectCross(viewProvider);
+
+    // Preselected point or origin
+    if (preselectPoint != -1 || preselectCross == 0) {
+        SbVec3f p;
+        bool found = false;
+        if (preselectCross == 0) {
+            p = SbVec3f(0.0f, 0.0f, glowZ);
+            found = true;
+        }
+        else {
+            const auto mfid = coinMapping.getIndexLayer(preselectPoint);
+            if (mfid != MultiFieldId::Invalid && mfid.layerId >= 0
+                && mfid.layerId < static_cast<int>(editModeScenegraphNodes.PointsCoordinate.size())
+                && mfid.fieldIndex >= 0
+                && mfid.fieldIndex
+                    < editModeScenegraphNodes.PointsCoordinate[mfid.layerId]->point.getNum()) {
+                p = editModeScenegraphNodes.PointsCoordinate[mfid.layerId]->point[mfid.fieldIndex];
+                p[2] = glowZ;
+                found = true;
+            }
+        }
+        if (found) {
+            pointCoord->point.setNum(1);
+            pointCoord->point.set1Value(0, p);
+        }
+    }
+
+    // Preselected curve, axis, or vertex-bearing curve under cursor
+    auto pushCurveVerts = [&](const SbVec3f* src, int count) {
+        const int prev = lineCoord->point.getNum();
+        lineCoord->point.setNum(prev + count);
+        SbVec3f* dst = lineCoord->point.startEditing();
+        for (int k = 0; k < count; k++) {
+            SbVec3f v = src[k];
+            v[2] = glowZ;
+            dst[prev + k] = v;
+        }
+        lineCoord->point.finishEditing();
+
+        const int prevSegs = lineSet->numVertices.getNum();
+        lineSet->numVertices.setNum(prevSegs + 1);
+        lineSet->numVertices.set1Value(prevSegs, count);
+    };
+
+    // Curves: regular geo (GeoId >= 0) or external geo (GeoId <= RefExt = -3).
+    // HAxis (-1) and VAxis (-2) are handled separately via preselectCross.
+    if (preselectCurve != Sketcher::GeoEnum::GeoUndef
+        && (preselectCurve >= 0 || preselectCurve <= Sketcher::GeoEnum::RefExt)) {
+        const auto mfid = coinMapping.getIndexLayer(preselectCurve, Sketcher::PointPos::none);
+        if (mfid != MultiFieldId::Invalid && mfid.layerId >= 0
+            && mfid.layerId < static_cast<int>(editModeScenegraphNodes.CurveSet.size())
+            && mfid.geoTypeId >= 0
+            && mfid.geoTypeId
+                < static_cast<int>(editModeScenegraphNodes.CurveSet[mfid.layerId].size())) {
+            auto* curveSet = editModeScenegraphNodes.CurveSet[mfid.layerId][mfid.geoTypeId];
+            auto* curveCoord =
+                editModeScenegraphNodes.CurvesCoordinate[mfid.layerId][mfid.geoTypeId];
+            if (mfid.fieldIndex >= 0 && mfid.fieldIndex < curveSet->numVertices.getNum()) {
+                int offset = 0;
+                for (int k = 0; k < mfid.fieldIndex; k++) {
+                    offset += curveSet->numVertices[k];
+                }
+                const int count = curveSet->numVertices[mfid.fieldIndex];
+                if (offset >= 0 && count > 0
+                    && offset + count <= curveCoord->point.getNum()) {
+                    pushCurveVerts(&curveCoord->point[offset], count);
+                }
+            }
+        }
+    }
+
+    // Preselect cross axis (1=H, 2=V). Upstream keeps the axes in separate
+    // H/V coordinate nodes, each holding 2 verts [start, end].
+    if (preselectCross == 1 || preselectCross == 2) {
+        auto* rootCoord = (preselectCross == 1)
+            ? editModeScenegraphNodes.RootCrossHCoordinate
+            : editModeScenegraphNodes.RootCrossVCoordinate;
+        if (rootCoord && rootCoord->point.getNum() >= 2) {
+            pushCurveVerts(&rootCoord->point[0], 2);
+        }
+    }
+
+    // Preselected constraint icons / labels. Each constraint is an SoSeparator
+    // child of constrGroup, with a SoZoomTranslation at FirstTranslationIndex
+    // whose abPos field holds the symbol's world position. Drop a glow point
+    // there so the same purple aura tracks constraint hovers.
+    auto* constrGroup = editModeScenegraphNodes.constrGroup;
+    if (constrGroup) {
+        const int n = constrGroup->getNumChildren();
+        for (int i = 0; i < n; ++i) {
+            if (!ViewProviderSketchCoinAttorney::isConstraintPreselected(viewProvider, i)) {
+                continue;
+            }
+            auto* sep = static_cast<SoSeparator*>(constrGroup->getChild(i));
+            const int translationIdx = static_cast<int>(
+                EditModeConstraintCoinManager::ConstraintNodePosition::FirstTranslationIndex);
+            if (translationIdx >= sep->getNumChildren()) {
+                continue;
+            }
+            auto* trans = dynamic_cast<SoZoomTranslation*>(sep->getChild(translationIdx));
+            if (!trans) {
+                continue;
+            }
+            const SbVec3f abPos = trans->abPos.getValue();
+            SbVec3f p(abPos[0], abPos[1], glowZ);
+            const int prev = pointCoord->point.getNum();
+            pointCoord->point.setNum(prev + 1);
+            pointCoord->point.set1Value(prev, p);
+        }
+    }
+}
+
+void EditModeCoinManager::updateSelectionGlow()
+{
+    auto* lineCoord = editModeScenegraphNodes.SelectionGlowLineCoordinate;
+    auto* lineSet = editModeScenegraphNodes.SelectionGlowLineSet;
+    auto* pointCoord = editModeScenegraphNodes.SelectionGlowPointCoordinate;
+
+    // Default to empty - renders nothing.
+    lineCoord->point.setNum(0);
+    lineSet->numVertices.setNum(0);
+    pointCoord->point.setNum(0);
+
+    const float vof = static_cast<float>(
+        ViewProviderSketchCoinAttorney::getViewOrientationFactor(viewProvider));
+    // One step deeper than the preselect glow so a hover-on-selected element
+    // shows BOTH the bright preselect aura and the dim selection aura, with
+    // the preselect on top.
+    const float glowZ = vof * (drawingParameters.zHighLine - 0.0010f);
+
+    // Helper to push a curve's vertex run into the line buffer at glowZ.
+    auto pushCurveByGeoId = [&](int GeoId) {
+        const auto mfid = coinMapping.getIndexLayer(GeoId, Sketcher::PointPos::none);
+        if (mfid == MultiFieldId::Invalid || mfid.layerId < 0
+            || mfid.layerId >= static_cast<int>(editModeScenegraphNodes.CurveSet.size())
+            || mfid.geoTypeId < 0
+            || mfid.geoTypeId
+                >= static_cast<int>(editModeScenegraphNodes.CurveSet[mfid.layerId].size())) {
+            return;
+        }
+        auto* curveSet = editModeScenegraphNodes.CurveSet[mfid.layerId][mfid.geoTypeId];
+        auto* curveCoord =
+            editModeScenegraphNodes.CurvesCoordinate[mfid.layerId][mfid.geoTypeId];
+        if (mfid.fieldIndex < 0 || mfid.fieldIndex >= curveSet->numVertices.getNum()) {
+            return;
+        }
+        int offset = 0;
+        for (int k = 0; k < mfid.fieldIndex; k++) {
+            offset += curveSet->numVertices[k];
+        }
+        const int count = curveSet->numVertices[mfid.fieldIndex];
+        if (offset < 0 || count <= 0 || offset + count > curveCoord->point.getNum()) {
+            return;
+        }
+        const int prev = lineCoord->point.getNum();
+        lineCoord->point.setNum(prev + count);
+        SbVec3f* dst = lineCoord->point.startEditing();
+        for (int k = 0; k < count; k++) {
+            SbVec3f v = curveCoord->point[offset + k];
+            v[2] = glowZ;
+            dst[prev + k] = v;
+        }
+        lineCoord->point.finishEditing();
+
+        const int prevSegs = lineSet->numVertices.getNum();
+        lineSet->numVertices.setNum(prevSegs + 1);
+        lineSet->numVertices.set1Value(prevSegs, count);
+    };
+
+    // Selected curves: regular geo (GeoId >= 0), external geo (GeoId <= RefExt),
+    // and the H/V axes (-1, -2). Axes need the RootCross*Coordinate fallback
+    // because they aren't routed through CurveSet. Upstream keeps H and V in
+    // separate 2-vert coordinate nodes.
+    auto* rootCoordH = editModeScenegraphNodes.RootCrossHCoordinate;
+    auto* rootCoordV = editModeScenegraphNodes.RootCrossVCoordinate;
+    ViewProviderSketchCoinAttorney::executeOnSelectionCurveSet(
+        viewProvider,
+        [&](int GeoId) {
+            if (GeoId == Sketcher::GeoEnum::HAxis || GeoId == Sketcher::GeoEnum::VAxis) {
+                auto* rootCoord =
+                    (GeoId == Sketcher::GeoEnum::HAxis) ? rootCoordH : rootCoordV;
+                if (rootCoord && rootCoord->point.getNum() >= 2) {
+                    const int prev = lineCoord->point.getNum();
+                    lineCoord->point.setNum(prev + 2);
+                    SbVec3f* dst = lineCoord->point.startEditing();
+                    for (int k = 0; k < 2; k++) {
+                        SbVec3f v = rootCoord->point[k];
+                        v[2] = glowZ;
+                        dst[prev + k] = v;
+                    }
+                    lineCoord->point.finishEditing();
+                    const int prevSegs = lineSet->numVertices.getNum();
+                    lineSet->numVertices.setNum(prevSegs + 1);
+                    lineSet->numVertices.set1Value(prevSegs, 2);
+                }
+                return;
+            }
+            // Only honour regular and external geo. Defensive against any
+            // other special negative values that might leak into the set.
+            if (GeoId >= 0 || GeoId <= Sketcher::GeoEnum::RefExt) {
+                pushCurveByGeoId(GeoId);
+            }
+        });
+
+    // Selected points and origin. Origin appears as a selected point with
+    // layer fieldIndex == -1 via the mapping, same convention as the geometry
+    // color update path.
+    ViewProviderSketchCoinAttorney::executeOnSelectionPointSet(
+        viewProvider,
+        [&](int pointId) {
+            const auto mfid = coinMapping.getIndexLayer(pointId);
+            SbVec3f p;
+            if (mfid.fieldIndex == -1) {
+                // Origin.
+                p = SbVec3f(0.0f, 0.0f, glowZ);
+            }
+            else if (mfid != MultiFieldId::Invalid && mfid.layerId >= 0
+                     && mfid.layerId
+                         < static_cast<int>(editModeScenegraphNodes.PointsCoordinate.size())
+                     && mfid.fieldIndex >= 0
+                     && mfid.fieldIndex
+                         < editModeScenegraphNodes.PointsCoordinate[mfid.layerId]
+                               ->point.getNum()) {
+                p = editModeScenegraphNodes.PointsCoordinate[mfid.layerId]
+                        ->point[mfid.fieldIndex];
+                p[2] = glowZ;
+            }
+            else {
+                return;
+            }
+            const int prev = pointCoord->point.getNum();
+            pointCoord->point.setNum(prev + 1);
+            pointCoord->point.set1Value(prev, p);
+        });
+
+    // Selected constraint icons / labels.
+    auto* constrGroup = editModeScenegraphNodes.constrGroup;
+    if (constrGroup) {
+        const int n = constrGroup->getNumChildren();
+        for (int i = 0; i < n; ++i) {
+            if (!ViewProviderSketchCoinAttorney::isConstraintSelected(viewProvider, i)) {
+                continue;
+            }
+            auto* sep = static_cast<SoSeparator*>(constrGroup->getChild(i));
+            const int translationIdx = static_cast<int>(
+                EditModeConstraintCoinManager::ConstraintNodePosition::FirstTranslationIndex);
+            if (translationIdx >= sep->getNumChildren()) {
+                continue;
+            }
+            auto* trans = dynamic_cast<SoZoomTranslation*>(sep->getChild(translationIdx));
+            if (!trans) {
+                continue;
+            }
+            const SbVec3f abPos = trans->abPos.getValue();
+            SbVec3f p(abPos[0], abPos[1], glowZ);
+            const int prev = pointCoord->point.getNum();
+            pointCoord->point.setNum(prev + 1);
+            pointCoord->point.set1Value(prev, p);
+        }
+    }
 }
 
 void EditModeCoinManager::setConstraintSelectability(bool enabled /* = true */)
@@ -1735,6 +2021,156 @@ void EditModeCoinManager::createEditModeInventorNodes()
     editModeScenegraphNodes.EditRoot->setName("Sketch_EditRoot");
     ViewProviderSketchCoinAttorney::addNodeToRoot(viewProvider, editModeScenegraphNodes.EditRoot);
     editModeScenegraphNodes.EditRoot->renderCaching = SoSeparator::OFF;
+
+    // Preselect glow overlay - added BEFORE the geometry so the geometry's
+    // contrastive foreground color draws on top of the wider purple aura.
+    {
+        editModeScenegraphNodes.PreselectGlowGroup = new SoSeparator;
+        editModeScenegraphNodes.PreselectGlowGroup->setName("PreselectGlowGroup");
+        editModeScenegraphNodes.PreselectGlowGroup->renderCaching = SoSeparator::OFF;
+
+        // Unpickable - the glow is decorative only.
+        auto* ps = new SoPickStyle;
+        ps->style = SoPickStyle::UNPICKABLE;
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(ps);
+
+        editModeScenegraphNodes.PreselectGlowMaterial = new SoMaterial;
+        editModeScenegraphNodes.PreselectGlowMaterial->setName("PreselectGlowMaterial");
+        editModeScenegraphNodes.PreselectGlowMaterial->diffuseColor = SbColor(0.7f, 0.1f, 0.95f);
+        editModeScenegraphNodes.PreselectGlowMaterial->emissiveColor = SbColor(0.7f, 0.1f, 0.95f);
+        editModeScenegraphNodes.PreselectGlowMaterial->transparency = 0.5f;
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(
+            editModeScenegraphNodes.PreselectGlowMaterial);
+
+        // Line glow
+        editModeScenegraphNodes.PreselectGlowLineDrawStyle = new SoDrawStyle;
+        editModeScenegraphNodes.PreselectGlowLineDrawStyle->setName("PreselectGlowLineDrawStyle");
+        editModeScenegraphNodes.PreselectGlowLineDrawStyle->lineWidth =
+            14.0f * drawingParameters.pixelScalingFactor;
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(
+            editModeScenegraphNodes.PreselectGlowLineDrawStyle);
+
+        editModeScenegraphNodes.PreselectGlowLineCoordinate = new SoCoordinate3;
+        editModeScenegraphNodes.PreselectGlowLineCoordinate->setName(
+            "PreselectGlowLineCoordinate");
+        editModeScenegraphNodes.PreselectGlowLineCoordinate->point.setNum(0);
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(
+            editModeScenegraphNodes.PreselectGlowLineCoordinate);
+
+        editModeScenegraphNodes.PreselectGlowLineSet = new SoLineSet;
+        editModeScenegraphNodes.PreselectGlowLineSet->setName("PreselectGlowLineSet");
+        editModeScenegraphNodes.PreselectGlowLineSet->numVertices.setNum(0);
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(
+            editModeScenegraphNodes.PreselectGlowLineSet);
+
+        // Point glow
+        editModeScenegraphNodes.PreselectGlowPointDrawStyle = new SoDrawStyle;
+        editModeScenegraphNodes.PreselectGlowPointDrawStyle->setName(
+            "PreselectGlowPointDrawStyle");
+        editModeScenegraphNodes.PreselectGlowPointDrawStyle->pointSize =
+            16.0f * drawingParameters.pixelScalingFactor;
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(
+            editModeScenegraphNodes.PreselectGlowPointDrawStyle);
+
+        editModeScenegraphNodes.PreselectGlowPointCoordinate = new SoCoordinate3;
+        editModeScenegraphNodes.PreselectGlowPointCoordinate->setName(
+            "PreselectGlowPointCoordinate");
+        editModeScenegraphNodes.PreselectGlowPointCoordinate->point.setNum(0);
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(
+            editModeScenegraphNodes.PreselectGlowPointCoordinate);
+
+        editModeScenegraphNodes.PreselectGlowPointSet = new SoMarkerSet;
+        editModeScenegraphNodes.PreselectGlowPointSet->setName("PreselectGlowPointSet");
+        // Pin to a registered CIRCLE_FILLED size; non-registered sizes silently
+        // fall back to CIRCLE_FILLED_7_7 inside MarkerBitmaps::getMarkerIndex,
+        // which would make the "glow" the same size as the regular vertex
+        // marker -- i.e. invisible.
+        editModeScenegraphNodes.PreselectGlowPointSet->markerIndex =
+            Gui::Inventor::MarkerBitmaps::getMarkerIndex("CIRCLE_FILLED", 25);
+        editModeScenegraphNodes.PreselectGlowGroup->addChild(
+            editModeScenegraphNodes.PreselectGlowPointSet);
+
+        editModeScenegraphNodes.EditRoot->addChild(editModeScenegraphNodes.PreselectGlowGroup);
+    }
+
+    // Selection glow overlay - same shape as the preselect glow but fainter
+    // and persistent. Added before the geometry so the foreground draws on
+    // top of the aura; added AFTER the preselect glow so when both apply to
+    // the same element, the preselect's brighter aura wins.
+    {
+        editModeScenegraphNodes.SelectionGlowGroup = new SoSeparator;
+        editModeScenegraphNodes.SelectionGlowGroup->setName("SelectionGlowGroup");
+        editModeScenegraphNodes.SelectionGlowGroup->renderCaching = SoSeparator::OFF;
+
+        // Unpickable - decorative.
+        auto* ps = new SoPickStyle;
+        ps->style = SoPickStyle::UNPICKABLE;
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(ps);
+
+        editModeScenegraphNodes.SelectionGlowMaterial = new SoMaterial;
+        editModeScenegraphNodes.SelectionGlowMaterial->setName("SelectionGlowMaterial");
+        editModeScenegraphNodes.SelectionGlowMaterial->diffuseColor = SbColor(0.7f, 0.1f, 0.95f);
+        editModeScenegraphNodes.SelectionGlowMaterial->emissiveColor = SbColor(0.7f, 0.1f, 0.95f);
+        // 40% as opaque as the preselect glow (0.5 -> 0.8 transparency). The
+        // selection state is persistent, so we want it visible but quiet
+        // enough that a hover (which adds the brighter preselect aura) still
+        // reads as a brighter highlight on top of the selection aura.
+        editModeScenegraphNodes.SelectionGlowMaterial->transparency = 0.8f;
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(
+            editModeScenegraphNodes.SelectionGlowMaterial);
+
+        // Line glow - 1.5x wider than the preselect glow (14 -> 21px) so the
+        // dimmer selection aura still reads at a glance.
+        editModeScenegraphNodes.SelectionGlowLineDrawStyle = new SoDrawStyle;
+        editModeScenegraphNodes.SelectionGlowLineDrawStyle->setName("SelectionGlowLineDrawStyle");
+        editModeScenegraphNodes.SelectionGlowLineDrawStyle->lineWidth =
+            21.0f * drawingParameters.pixelScalingFactor;
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(
+            editModeScenegraphNodes.SelectionGlowLineDrawStyle);
+
+        editModeScenegraphNodes.SelectionGlowLineCoordinate = new SoCoordinate3;
+        editModeScenegraphNodes.SelectionGlowLineCoordinate->setName(
+            "SelectionGlowLineCoordinate");
+        editModeScenegraphNodes.SelectionGlowLineCoordinate->point.setNum(0);
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(
+            editModeScenegraphNodes.SelectionGlowLineCoordinate);
+
+        editModeScenegraphNodes.SelectionGlowLineSet = new SoLineSet;
+        editModeScenegraphNodes.SelectionGlowLineSet->setName("SelectionGlowLineSet");
+        editModeScenegraphNodes.SelectionGlowLineSet->numVertices.setNum(0);
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(
+            editModeScenegraphNodes.SelectionGlowLineSet);
+
+        // Point glow
+        editModeScenegraphNodes.SelectionGlowPointDrawStyle = new SoDrawStyle;
+        editModeScenegraphNodes.SelectionGlowPointDrawStyle->setName(
+            "SelectionGlowPointDrawStyle");
+        editModeScenegraphNodes.SelectionGlowPointDrawStyle->pointSize =
+            16.0f * drawingParameters.pixelScalingFactor;
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(
+            editModeScenegraphNodes.SelectionGlowPointDrawStyle);
+
+        editModeScenegraphNodes.SelectionGlowPointCoordinate = new SoCoordinate3;
+        editModeScenegraphNodes.SelectionGlowPointCoordinate->setName(
+            "SelectionGlowPointCoordinate");
+        editModeScenegraphNodes.SelectionGlowPointCoordinate->point.setNum(0);
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(
+            editModeScenegraphNodes.SelectionGlowPointCoordinate);
+
+        editModeScenegraphNodes.SelectionGlowPointSet = new SoMarkerSet;
+        editModeScenegraphNodes.SelectionGlowPointSet->setName("SelectionGlowPointSet");
+        // Step up to size 30 (the next registered CIRCLE_FILLED size beyond
+        // preselect's 25). 1.5x of 25 would be 37.5 but only 5/7/9/11/13/15
+        // /20/25/30 are registered; non-registered sizes silently fall back
+        // to CIRCLE_FILLED_7_7, which would make the selection glow
+        // imperceptible.
+        editModeScenegraphNodes.SelectionGlowPointSet->markerIndex =
+            Gui::Inventor::MarkerBitmaps::getMarkerIndex("CIRCLE_FILLED", 30);
+        editModeScenegraphNodes.SelectionGlowGroup->addChild(
+            editModeScenegraphNodes.SelectionGlowPointSet);
+
+        editModeScenegraphNodes.EditRoot->addChild(editModeScenegraphNodes.SelectionGlowGroup);
+    }
 
     // Create Geometry Coin nodes ++++++++++++++++++++++++++++++++++++++
     pEditModeGeometryCoinManager->createEditModeInventorNodes();

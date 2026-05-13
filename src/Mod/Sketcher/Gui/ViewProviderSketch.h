@@ -999,7 +999,11 @@ private:
 
     bool isCurveSelected(int curveId) const;
 
+    void executeOnSelectionCurveSet(std::function<void(const int)>&& operation) const;
+
     bool isConstraintSelected(int constraintId) const;
+
+    void executeOnSelectionConstraintSet(std::function<void(const int)>&& operation) const;
 
     //********* ViewProviderSketchDrawSketchHandlerAttorney **********//
     void setConstraintSelectability(bool enabled = true);
