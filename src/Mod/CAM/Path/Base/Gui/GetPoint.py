@@ -119,11 +119,18 @@ class TaskPanel:
         def displayPoint(p):
             self.point = p
             shown = frame.inverse().multVec(p)
-            self.formPoint.XGlobal.setProperty("rawValue", shown.x)
-            self.formPoint.YGlobal.setProperty("rawValue", shown.y)
-            self.formPoint.ZGlobal.setProperty("rawValue", shown.z)
-            self.formPoint.XGlobal.setFocus()
-            self.formPoint.XGlobal.selectAll()
+            try:
+                self.formPoint.XGlobal.setProperty("rawValue", shown.x)
+                self.formPoint.YGlobal.setProperty("rawValue", shown.y)
+                self.formPoint.ZGlobal.setProperty("rawValue", shown.z)
+                self.formPoint.XGlobal.setFocus()
+                self.formPoint.XGlobal.selectAll()
+            except RuntimeError:
+                # The point-edit form's underlying C++ widget has been deleted
+                # while this Coin callback is still registered (panel torn down
+                # without cleanup). Remove the dangling callbacks so we don't
+                # flood the report on every mouse move.
+                self.removeGlobalCallbacks()
 
         def mouseMove(cb):
             p = None

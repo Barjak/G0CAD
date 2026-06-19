@@ -25,6 +25,7 @@
 
 #include <Base/Console.h>
 #include <Base/Exception.h>
+#include <Base/Sequencer.h>
 
 #include <Standard_Failure.hxx>
 
@@ -57,6 +58,26 @@ void QtPreviewUpdateScheduler::schedulePreviewRecompute(App::DocumentObject* obj
 void QtPreviewUpdateScheduler::flush()
 {
     scheduled = false;
+
+    // Re-entrancy guard. flush() can be reached from *inside* a running operation:
+    // a long OCCT boolean reports progress, Gui::SequencerBar::setProgress() pumps
+    // the Qt event loop (qApp->processEvents()), and that delivers this queued
+    // flush. Running updatePreview() now would launch a second OCCT boolean nested
+    // inside the first; OCCT's OSD_ThreadPool is not re-entrant, so it deadlocks
+    // (PartDesign Hole task dialog with many holes). Key off the progress sequencer
+    // rather than Document::Recomputing: the task dialogs recompute via
+    // recomputeFeature(), which does NOT set that status, but every progress-tracked
+    // op runs a SequencerLauncher. If one is active we are nested -- defer the whole
+    // flush and re-post it. Qt's sendPostedEvents snapshots the queue, so the re-post
+    // fires on a later event-loop pass (after the op finishes), never within the
+    // in-flight processEvents() -- no busy spin.
+    if (Base::Sequencer().isRunning()) {
+        if (!this->toBeUpdated.empty() && !scheduled) {
+            scheduled = true;
+            QMetaObject::invokeMethod(this, &QtPreviewUpdateScheduler::flush, Qt::QueuedConnection);
+        }
+        return;
+    }
 
     // use std::exchange to prevent race conditions on updates that could occur during a flush
     for (auto objects = std::exchange(this->toBeUpdated, {}); auto& object : objects) {
