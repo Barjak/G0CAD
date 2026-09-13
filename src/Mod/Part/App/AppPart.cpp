@@ -23,9 +23,13 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <cstdlib>
+
 #include <Interface_Static.hxx>
 #include <IGESControl_Controller.hxx>
 #include <STEPControl_Controller.hxx>
+#include <OSD_ThreadPool.hxx>
+#include <Standard_Failure.hxx>
 #include <Standard_Version.hxx>
 #include <Message.hxx>
 #include <Message_Messenger.hxx>
@@ -238,6 +242,51 @@ PyMOD_INIT_FUNC(Part)
         PyMOD_Return(nullptr);
     }
     Base::Console().log("Module: Part\n");
+
+    // Size OCCT's global thread pool, which every parallel boolean (BOPTools_Parallel ->
+    // OSD_ThreadPool::DefaultPool) draws its workers from.
+    //
+    // OCCT 7.8 keeps ONE global Standard_ErrorHandler chain behind ONE global
+    // Standard_Mutex; every OCC_CATCH_SIGNALS inside a per-pair BOPAlgo_PaveFiller
+    // functor and every Standard_Mutex::Sentry (which registers an error-handler
+    // callback) takes that lock.  On boolean work made of many small pairs the lock,
+    // not the geometry, becomes the bottleneck.  Measured on a CAM job (24 logical
+    // cores): op1 base-geometry prep 26.1 s wall / 394 CPU-s with the default pool
+    // versus 18.1 s wall / 18.1 CPU-s with a single thread -- i.e. the parallel path
+    // was slower in wall clock and ~22x more expensive in CPU, with 68 % of all
+    // samples in native_queued_spin_lock_slowpath.  Upstream fixed the root cause in
+    // OCCT 8.0.0 (commit 078dfc44a, "use thread_local stack instead of global mutex
+    // lock") by making the handler chain thread_local; until this build moves to that
+    // version, capping the pool is the only lever on our side.
+    //
+    // 0 (the default) leaves OCCT's own choice (one thread per logical processor)
+    // untouched, so behaviour is unchanged unless the user asks for it.  Output is
+    // unaffected either way: the same job produced byte-identical G-code (934,672
+    // lines) with the default pool and with a single-threaded one.
+    {
+        int nbOcctThreads = 0;
+        try {
+            ParameterGrp::handle hPartGrp = App::GetApplication().GetParameterGroupByPath(
+                "User parameter:BaseApp/Preferences/Mod/Part");
+            nbOcctThreads = static_cast<int>(hPartGrp->GetInt("OcctThreadPoolSize", 0));
+        }
+        catch (const Base::Exception&) {
+            nbOcctThreads = 0;
+        }
+        if (const char* envThreads = getenv("FC_OCCT_THREADS")) {
+            nbOcctThreads = std::atoi(envThreads);
+        }
+        if (nbOcctThreads > 0) {
+            try {
+                OSD_ThreadPool::DefaultPool(nbOcctThreads)->Init(nbOcctThreads);
+                Base::Console().log("OCCT thread pool limited to %d thread(s)\n", nbOcctThreads);
+            }
+            catch (const Standard_Failure& e) {
+                Base::Console().warning("Cannot resize the OCCT thread pool: %s\n",
+                                        e.GetMessageString());
+            }
+        }
+    }
 
     // This is highly experimental and we should keep an eye on it
     // if we have mysterious crashes
