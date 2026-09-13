@@ -99,6 +99,38 @@ static void applyOverlayDepthState(SoState* state, OverlayDepthMode depthMode)
     }
 }
 
+/// Pushes the state and applies the overlay material/depth setup. The caller
+/// must pop the state after rendering. \a lineSet is the node the packed color
+/// is attributed to (only used by Coin as the cache dependency for the color).
+/// \a packedColor is caller-owned storage: SoLazyElement::setPacked() keeps a
+/// pointer to it and reads it when the shape is rendered, so it has to outlive
+/// the GLRender() call that follows.
+static void beginOverlayState(
+    SoState* state,
+    SoNode* lineSet,
+    const Base::Color& color,
+    OverlayDepthMode depthMode,
+    uint32_t& packedColor
+)
+{
+    state->push();
+
+    applyOverlayPrimitiveState(state, lineSet);
+    applyOverlayDepthState(state, depthMode);
+
+    const SbColor sbColor(color.r, color.g, color.b);
+    const float transparency = std::max(0.0f, 1.0f - color.a);
+    const bool hasTransparency = transparency > 0.0f;
+    if (hasTransparency) {
+        SoShapeStyleElement::setTransparencyType(state, SoGLRenderAction::BLEND);
+        SoLazyElement::setTransparencyType(state, SoGLRenderAction::BLEND);
+    }
+
+    SoLazyElement::setEmissive(state, &sbColor);
+    packedColor = sbColor.getPackedValue(transparency);
+    SoLazyElement::setPacked(state, lineSet, 1, &packedColor, hasTransparency);
+}
+
 static void renderOverlayLines(
     SoGLRenderAction* action,
     SoIndexedLineSet* lineSet,
@@ -136,22 +168,8 @@ static void renderOverlayLines(
     }
 
     auto state = action->getState();
-    state->push();
-
-    applyOverlayPrimitiveState(state, lineSet);
-    applyOverlayDepthState(state, depthMode);
-
-    const SbColor sbColor(color.r, color.g, color.b);
-    const float transparency = std::max(0.0f, 1.0f - color.a);
-    const bool hasTransparency = transparency > 0.0f;
-    if (hasTransparency) {
-        SoShapeStyleElement::setTransparencyType(state, SoGLRenderAction::BLEND);
-        SoLazyElement::setTransparencyType(state, SoGLRenderAction::BLEND);
-    }
-
-    SoLazyElement::setEmissive(state, &sbColor);
-    uint32_t packedColor = sbColor.getPackedValue(transparency);
-    SoLazyElement::setPacked(state, lineSet, 1, &packedColor, hasTransparency);
+    uint32_t packedColor = 0;  // must stay alive until lineSet->GLRender() returns
+    beginOverlayState(state, lineSet, color, depthMode, packedColor);
 
     // setValues() does not shrink the field, so rewrite the overlay index
     // array to the exact size to avoid stale segments from the previous
@@ -162,6 +180,36 @@ static void renderOverlayLines(
     lineSet->coordIndex.finishEditing();
     lineSet->GLRender(action);
 
+    state->pop();
+}
+
+/// Overlay for the whole edge set (select-all / highlight-all).
+///
+/// Instead of expanding every polyline of \a self into standalone segments and
+/// copying them into a scratch line set on every frame (which for a toolpath
+/// with 1e6+ segments means rebuilding ~4e6 indices, and forces Coin to rebuild
+/// that scratch node's vertex array indexer and index VBO each frame), draw the
+/// node's own coordIndex again under the overlay state. Coin then reuses the
+/// node's cached vertex array indexer and VBOs, so this is a single draw call.
+/// The rasterized pixels are the same: a line strip is rasterized segment by
+/// segment exactly like the equivalent set of independent segments.
+static void renderOverlayWholeSet(
+    SoGLRenderAction* action,
+    SoIndexedLineSet* self,
+    const Base::Color& color,
+    OverlayDepthMode depthMode
+)
+{
+    if (!action || !self || self->coordIndex.getNum() < 2) {
+        return;
+    }
+
+    auto state = action->getState();
+    uint32_t packedColor = 0;  // must stay alive until GLRender() returns
+    beginOverlayState(state, self, color, depthMode, packedColor);
+    // Qualified call: render the plain indexed line set, not the (virtual)
+    // SoBrepEdgeSet::GLRender we are being called from.
+    self->SoIndexedLineSet::GLRender(action);
     state->pop();
 }
 
@@ -501,12 +549,10 @@ void SoBrepEdgeSet::renderHighlight(SoGLRenderAction* action, SelContextPtr ctx)
     int num = (int)ctx->hl.size();
     if (num > 0) {
         if (ctx->hl[0] < 0) {
-            renderOverlayLines(
+            renderOverlayWholeSet(
                 action,
-                overlayLineSet,
-                this->coordIndex.getValues(0),
-                this->coordIndex.getNum(),
-                ctx->highlightColor,
+                this,
+                Base::Color(ctx->highlightColor[0], ctx->highlightColor[1], ctx->highlightColor[2], 1.0f),
                 OverlayDepthMode::DrawOnTop
             );
         }
@@ -545,12 +591,10 @@ void SoBrepEdgeSet::renderSelection(SoGLRenderAction* action, SelContextPtr ctx,
     int num = (int)ctx->sl.size();
     if (num > 0) {
         if (ctx->sl[0] < 0) {
-            renderOverlayLines(
+            renderOverlayWholeSet(
                 action,
-                overlayLineSet,
-                this->coordIndex.getValues(0),
-                this->coordIndex.getNum(),
-                ctx->selectionColor,
+                this,
+                Base::Color(ctx->selectionColor[0], ctx->selectionColor[1], ctx->selectionColor[2], 1.0f),
                 OverlayDepthMode::RespectDepth
             );
         }

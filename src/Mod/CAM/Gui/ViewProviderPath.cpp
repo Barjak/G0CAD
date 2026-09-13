@@ -22,13 +22,17 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
 #include <limits>
 #include <boost/algorithm/string/replace.hpp>
 
 #include <Inventor/SbVec3f.h>
 #include <Inventor/SbXfBox3d.h>
+#include <Inventor/actions/SoGLRenderAction.h>
 #include <Inventor/details/SoLineDetail.h>
+#include <Inventor/elements/SoLazyElement.h>
 #include <Inventor/nodes/SoBaseColor.h>
+#include <Inventor/nodes/SoCallback.h>
 #include <Inventor/nodes/SoCoordinate3.h>
 #include <Inventor/nodes/SoDrawStyle.h>
 #include <Inventor/nodes/SoMaterial.h>
@@ -137,6 +141,21 @@ public:
     SoSwitch* pcLastArrowSwitch = nullptr;
 };
 }  // namespace PathGui
+
+namespace
+{
+// Forces flat shading while the toolpath line set is rendered. The line colors
+// are bound PER_VERTEX_INDEXED (see ViewProviderPath::onChanged for NormalColor)
+// and with flat shading every segment is drawn in the color of its last vertex,
+// which reproduces the former per-segment (PER_PART) coloring exactly while
+// letting Coin render the whole set through its vertex array / VBO path.
+void setFlatShadingCB(void* /*userdata*/, SoAction* action)
+{
+    if (action->isOfType(SoGLRenderAction::getClassTypeId())) {
+        SoLazyElement::setShadeModel(action->getState(), TRUE);
+    }
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////////
 
@@ -284,6 +303,9 @@ void ViewProviderPath::attach(App::DocumentObject* pcObj)
     SoSeparator* linesep = new SoSeparator;
     linesep->addChild(pcLineColor);
     linesep->addChild(pcMatBind);
+    auto flatShading = new SoCallback;
+    flatShading->setCallback(setFlatShadingCB);
+    linesep->addChild(flatShading);
     linesep->addChild(pcDrawStyle);
     linesep->addChild(pcLineCoords);
     linesep->addChild(pcLines);
@@ -374,7 +396,8 @@ void ViewProviderPath::onChanged(const App::Property* prop)
         pcDrawStyle->lineWidth = LineWidth.getValue();
     }
     else if (prop == &NormalColor) {
-        if (!colorindex.empty() && coordStart >= 0 && coordStart < (int)colorindex.size()) {
+        const int numPoints = pcLineCoords->point.getNum();
+        if (!colorindex.empty() && numPoints > 0) {
             const Base::Color& c = NormalColor.getValue();
             ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
                 "User parameter:BaseApp/Preferences/Mod/CAM"
@@ -393,26 +416,44 @@ void ViewProviderPath::onChanged(const App::Property* prop)
             pg = ((pcol >> 16) & 0xff) / 255.0;
             pb = ((pcol >> 8) & 0xff) / 255.0;
 
-            pcMatBind->value = SoMaterialBinding::PER_PART;
-            // resizing and writing the color vector:
-
-            int count = coordEnd - coordStart;
-            if (count > (int)colorindex.size() - coordStart) {
-                count = colorindex.size() - coordStart;
-            }
-            pcLineColor->diffuseColor.setNum(count);
-            SbColor* colors = pcLineColor->diffuseColor.startEditing();
-            for (int i = 0; i < count; i++) {
-                switch (colorindex[i + coordStart]) {
+            // The colors are bound per vertex, indexed through coordIndex, rather
+            // than per segment. SoIndexedLineSet only takes its vertex array / VBO
+            // render path for OVERALL and PER_VERTEX_INDEXED bindings; PER_PART
+            // falls back to immediate mode (one glColor + two glVertex calls per
+            // segment), which costs on the order of 100 ms per frame for a path
+            // with 1e6+ segments whenever the render cache cannot be used.
+            //
+            // colorindex[j] describes the move that arrives at point j + 1, i.e.
+            // the segment (j -> j + 1). With the flat shading callback added in
+            // attach() a segment is drawn in the color of its last vertex, so
+            // color[k] = colorindex[k - 1] yields exactly the per-segment picture.
+            // Point 0 (the start position) never ends a segment; its color is
+            // irrelevant. All points are covered because coordIndex holds absolute
+            // coordinate indices regardless of StartIndex / ShowCount.
+            pcMatBind->value = SoMaterialBinding::PER_VERTEX_INDEXED;
+            const SbColor rapid(rr, rg, rb);
+            const SbColor feed(c.r, c.g, c.b);
+            const SbColor probe(pr, pg, pb);
+            auto colorFor = [&](int ci) -> const SbColor& {
+                switch (ci) {
                     case 0:
-                        colors[i] = SbColor(rr, rg, rb);
-                        break;
+                        return rapid;
                     case 1:
-                        colors[i] = SbColor(c.r, c.g, c.b);
-                        break;
+                        return feed;
                     default:
-                        colors[i] = SbColor(pr, pg, pb);
+                        return probe;
                 }
+            };
+
+            pcLineColor->diffuseColor.setNum(numPoints);
+            SbColor* colors = pcLineColor->diffuseColor.startEditing();
+            const int n = std::min(numPoints, static_cast<int>(colorindex.size()) + 1);
+            colors[0] = colorFor(colorindex[0]);
+            for (int k = 1; k < n; ++k) {
+                colors[k] = colorFor(colorindex[k - 1]);
+            }
+            for (int k = n; k < numPoints; ++k) {
+                colors[k] = rapid;
             }
             pcLineColor->diffuseColor.finishEditing();
         }
