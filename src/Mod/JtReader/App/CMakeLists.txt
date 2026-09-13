@@ -9,6 +9,12 @@ include_directories(
     ${CMAKE_CURRENT_BINARY_DIR}
 )
 
+# ${OCC_LIBRARIES} are bare toolkit names (TKernel, TKBRep, ...), so without an
+# explicit search path the linker resolves them from the default prefix. When
+# OCCT lives outside it, that silently links a DIFFERENT OCCT than the rest of
+# the build - two majors in one process, which crashes on first use.
+link_directories(${OCC_LIBRARY_DIR})
+
 set(JtReader_LIBS
     Mesh
     ${OCC_LIBRARIES}
