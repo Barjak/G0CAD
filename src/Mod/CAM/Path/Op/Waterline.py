@@ -50,7 +50,7 @@ import PathScripts.PathUtils as PathUtils
 import math
 import time
 import numpy
-import waterline_grid
+import cam_accel
 from PySide.QtCore import QT_TRANSLATE_NOOP
 
 # lazily loaded modules
@@ -1340,7 +1340,7 @@ class ObjectWaterline(PathOp.ObjectOp):
             gridY = grid[:, :, 1]
             gridZ = grid[:, :, 2] + depOfst
 
-            # Extract Waterline Layers (all layers at once, in C++; see waterline_grid.cpp)
+            # Extract Waterline Layers (all layers at once, in C++; see cam_accel.cpp)
             lenSL = numScanLines
             pntsPerLine = ptPrLn
             msg = "--OCL scan: " + str(lenSL * pntsPerLine) + " points, with "
@@ -1349,7 +1349,7 @@ class ObjectWaterline(PathOp.ObjectOp):
 
             layTime = time.time()
             self.topoMap = []
-            layers = waterline_grid.extract_layers(gridZ, numpy.array(depthparams, dtype=float), bool(self.CutClimb))
+            layers = cam_accel.extract_layers(gridZ, numpy.array(depthparams, dtype=float), bool(self.CutClimb))
             Path.Log.debug("--All layer extractions took " + str(time.time() - layTime) + " s")
             for lyr, (layDep, loops) in enumerate(zip(depthparams, layers)):
                 Path.Log.debug("Layer " + str(lyr) + ": " + str(len(loops)) + " loops.")

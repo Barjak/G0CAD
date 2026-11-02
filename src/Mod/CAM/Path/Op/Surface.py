@@ -51,6 +51,8 @@ import Path.Op.Base as PathOp
 import Path.Op.SurfaceSupport as PathSurfaceSupport
 import PathScripts.PathUtils as PathUtils
 import math
+import numpy
+import cam_accel
 import time
 
 # lazily loaded modules
@@ -1091,7 +1093,7 @@ class ObjectSurface(PathOp.ObjectOp):
         SCANDATA = []
 
         def getTransition(two):
-            first = two[0][0][0]  # [step][item][point]
+            first = self._vec(two[0][0][0])  # [step][item][point]
             safe = obj.SafeHeight.Value + 0.1
             trans = [[FreeCAD.Vector(first.x, first.y, safe)]]
             return trans
@@ -1286,9 +1288,9 @@ class ObjectSurface(PathOp.ObjectOp):
                     if LN == "BRK":
                         stpOvr.append(LN)
                     else:
-                        seg = CLP[offsets[span] : offsets[span + 1]].tolist()
+                        # one (n, 3) array per line; _vec() makes a Vector where one is needed
+                        stpOvr.append(CLP[offsets[span] : offsets[span + 1]])
                         span += 1
-                        stpOvr.append([FreeCAD.Vector(x, y, z) for x, y, z in seg])
                 SCANS.append(stpOvr)
                 stpOvr = []
         elif obj.CutPattern in ["Circular", "CircularZigZag"]:
@@ -1357,6 +1359,33 @@ class ObjectSurface(PathOp.ObjectOp):
         return [FreeCAD.Vector(p.x, p.y, p.z) for p in CLP]
 
     # Main planar scan functions
+    @staticmethod
+    def _vec(p):
+        """A FreeCAD.Vector for a scan point that may be a Vector or a row of an (n, 3) array."""
+        if isinstance(p, FreeCAD.Vector):
+            return p
+        x, y, z = p.tolist()
+        return FreeCAD.Vector(x, y, z)
+
+    @staticmethod
+    def _isBreak(prt):
+        return isinstance(prt, str) and prt == "BRK"
+
+    @staticmethod
+    def _toVectorLists(SCANDATA):
+        """Scan data with every (n, 3) array replaced by a list of Vectors (for the code paths
+        that index points as objects)."""
+        out = []
+        for SO in SCANDATA:
+            parts = []
+            for prt in SO:
+                if isinstance(prt, numpy.ndarray):
+                    parts.append([FreeCAD.Vector(x, y, z) for x, y, z in prt.tolist()])
+                else:
+                    parts.append(prt)
+            out.append(parts)
+        return out
+
     def _planarDropCutSingle(self, JOB, obj, pdc, safePDC, depthparams, SCANDATA):
         Path.Log.debug("_planarDropCutSingle()")
 
@@ -1378,7 +1407,7 @@ class ObjectSurface(PathOp.ObjectOp):
             peIdx = lenSCANDATA - 1
 
         # Send cutter to x,y position of first point on first line
-        first = SCANDATA[0][0][0]  # [step][item][point]
+        first = self._vec(SCANDATA[0][0][0])  # [step][item][point]
         GCODE.append(Path.Command("G0", {"X": first.x, "Y": first.y, "F": self.horizRapid}))
 
         # Cycle through step-over sections (line segments or arcs)
@@ -1388,7 +1417,7 @@ class ObjectSurface(PathOp.ObjectOp):
             cmds = []
             PRTS = SCANDATA[so]
             lenPRTS = len(PRTS)
-            first = PRTS[0][0]  # first point of arc/line stepover group
+            first = self._vec(PRTS[0][0])  # first point of arc/line stepover group
             last = None
             cmds.append(Path.Command("N (Begin step {}.)".format(so), {}))
 
@@ -1408,13 +1437,13 @@ class ObjectSurface(PathOp.ObjectOp):
             for i in range(0, lenPRTS):
                 prt = PRTS[i]
                 lenPrt = len(prt)
-                if prt == "BRK":
-                    nxtStart = PRTS[i + 1][0]
+                if self._isBreak(prt):
+                    nxtStart = self._vec(PRTS[i + 1][0])
                     cmds.append(Path.Command("N (Break)", {}))
                     cmds.extend(self._stepTransitionCmds(obj, last, nxtStart, safePDC, tolrnc))
                 else:
                     cmds.append(Path.Command("N (part {}.)".format(i + 1), {}))
-                    last = prt[lenPrt - 1]
+                    last = self._vec(prt[lenPrt - 1])
                     if so == peIdx or peIdx == -1:
                         cmds.extend(self._planarSinglepassProcess(obj, prt))
                     elif (
@@ -1442,17 +1471,24 @@ class ObjectSurface(PathOp.ObjectOp):
         return GCODE
 
     def _planarSinglepassProcess(self, obj, points):
+        feed = self.horizFeed
+        if isinstance(points, numpy.ndarray):
+            # (n, 3) scan line: the same Ramer-Douglas-Peucker pass as simplify3dLine, in C++
+            if obj.OptimizeLinearPaths:
+                points = points[cam_accel.simplify3d(points, obj.LinearDeflection.Value)]
+            return [Path.Command("G1", {"X": x, "Y": y, "Z": z, "F": feed}) for x, y, z in points.tolist()]
         if obj.OptimizeLinearPaths:
             points = PathUtils.simplify3dLine(points, tolerance=obj.LinearDeflection.Value)
         # Begin processing ocl points list into gcode
         commands = []
         for pnt in points:
             commands.append(
-                Path.Command("G1", {"X": pnt.x, "Y": pnt.y, "Z": pnt.z, "F": self.horizFeed})
+                Path.Command("G1", {"X": pnt.x, "Y": pnt.y, "Z": pnt.z, "F": feed})
             )
         return commands
 
     def _planarDropCutMulti(self, JOB, obj, pdc, safePDC, depthparams, SCANDATA):
+        SCANDATA = self._toVectorLists(SCANDATA)
         GCODE = [Path.Command("N (Beginning of Multi-pass layers.)", {})]
         tolrnc = JOB.GeometryTolerance.Value
         lenDP = len(depthparams)
@@ -1973,7 +2009,9 @@ class ObjectSurface(PathOp.ObjectOp):
             numParts = len(SO)
             for prt in range(0, numParts):
                 PRT = SO[prt]
-                if PRT != "BRK":
+                if isinstance(PRT, numpy.ndarray):
+                    PRT[:, 2] += DepthOffset
+                elif not self._isBreak(PRT):
                     numPts = len(PRT)
                     for pt in range(0, numPts):
                         SCANDATA[s][prt][pt].z += DepthOffset

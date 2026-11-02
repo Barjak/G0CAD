@@ -25,6 +25,7 @@
 #include <algorithm>
 
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <IMeshTools_Parameters.hxx>
 #include <BRepTools.hxx>
 #include <Standard_Version.hxx>
 #include <TopoDS_Shape.hxx>
@@ -228,7 +229,13 @@ Mesh::MeshObject* Mesher::createStandard() const
 {
     if (!shape.IsNull()) {
         BRepTools::Clean(shape);
-        BRepMesh_IncrementalMesh aMesh(shape, deflection, relative, angularDeflection);
+        // mesh the faces in parallel; each face's triangulation is independent of the others
+        IMeshTools_Parameters params;
+        params.Deflection = deflection;
+        params.Relative = relative;
+        params.Angle = angularDeflection;
+        params.InParallel = Standard_True;
+        BRepMesh_IncrementalMesh aMesh(shape, params);
     }
 
     std::vector<Part::TopoShape::Domain> domains;

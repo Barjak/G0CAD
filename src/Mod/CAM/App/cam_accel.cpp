@@ -20,7 +20,9 @@
  *                                                                         *
  **************************************************************************/
 
-// waterline_grid: the Waterline op's grid-based layer extraction, ported from
+// cam_accel: C++ ports of CAM-op inner loops that were interpreted Python.
+//
+// extract_layers: the Waterline op's grid-based layer extraction, ported from
 // Path/Op/Waterline.py (_createTopoMap, _bufferTopoMap, _highlightWaterline,
 // _extractWaterlines, _trackLoop, _findNextWlPoint) statement by statement so
 // that the loops it returns are identical to the Python original. The Python
@@ -32,6 +34,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -345,11 +349,81 @@ py::list extract_layers(py::array_t<double, py::array::c_style | py::array::forc
     return result;
 }
 
-PYBIND11_MODULE(waterline_grid, m)
+// simplify3d(points, tolerance) -> int64 indices of the points kept by
+// PathScripts.PathUtils.simplify3dLine (Ramer-Douglas-Peucker, stack based), reproducing its
+// arithmetic exactly: Base::Vector3d::DistanceToLineSegment (which returns p1 itself for a
+// zero-length segment), Length(), strict '>' comparisons and the same traversal order.
+py::array_t<int64_t> simplify3d(py::array_t<double, py::array::c_style | py::array::forcecast> points,
+                                double tolerance)
 {
-    m.doc() = "Grid-based waterline layer extraction for the CAM Waterline op (C++ port of the "
-              "topo-map algorithm in Path/Op/Waterline.py)";
+    if (points.ndim() != 2 || points.shape(1) != 3) {
+        throw std::invalid_argument("simplify3d: points must be an (N, 3) array");
+    }
+    const long n = static_cast<long>(points.shape(0));
+    const double* P = points.data();
+    std::vector<int64_t> results;
+    if (n == 0) {
+        throw std::out_of_range("simplify3d: empty point list");
+    }
+    results.reserve(64);
+    std::vector<std::pair<long, long>> stack;
+    stack.emplace_back(0, n - 1);
+    while (!stack.empty()) {
+        const long start = stack.back().first;
+        const long end = stack.back().second;
+        stack.pop_back();
+        if (end - start < 2) {
+            for (long i = start; i < end; ++i) {
+                results.push_back(i);
+            }
+            continue;
+        }
+        const double* p1 = P + 3 * start;
+        const double* p2 = P + 3 * end;
+        const double lx = p1[0] - p2[0], ly = p1[1] - p2[1], lz = p1[2] - p2[2];
+        const double len2 = lx * lx + ly * ly + lz * lz;
+        const double dx = p2[0] - p1[0], dy = p2[1] - p1[1], dz = p2[2] - p1[2];
+        long maxIndex = 0;
+        double maxDistance = 0.0;
+        for (long i = start + 1; i < end; ++i) {
+            const double* q = P + 3 * i;
+            double distance;
+            if (len2 == 0) {
+                distance = std::sqrt((p1[0] * p1[0]) + (p1[1] * p1[1]) + (p1[2] * p1[2]));
+            }
+            else {
+                const double px = q[0] - p1[0], py = q[1] - p1[1], pz = q[2] - p1[2];
+                const double dot = (px * dx) + (py * dy) + (pz * dz);
+                const double t = std::clamp<double>(dot / len2, 0, 1);
+                const double ex = dx * t - px, ey = dy * t - py, ez = dz * t - pz;
+                distance = std::sqrt((ex * ex) + (ey * ey) + (ez * ez));
+            }
+            if (distance > maxDistance) {
+                maxDistance = distance;
+                maxIndex = i;
+            }
+        }
+        if (maxDistance > tolerance) {
+            stack.emplace_back(maxIndex, end);
+            stack.emplace_back(start, maxIndex);
+        }
+        else {
+            results.push_back(start);
+        }
+    }
+    results.push_back(n - 1);
+    py::array_t<int64_t> a(static_cast<py::ssize_t>(results.size()));
+    std::copy(results.begin(), results.end(), a.mutable_data());
+    return a;
+}
+
+PYBIND11_MODULE(cam_accel, m)
+{
+    m.doc() = "C++ ports of CAM op inner loops: grid-based waterline layer extraction "
+              "(Path/Op/Waterline.py) and simplify3dLine (PathScripts/PathUtils.py)";
     m.def("extract_layers", &extract_layers, py::arg("z"), py::arg("lay_deps"), py::arg("climb"),
           "Return, for each layer depth, the list of loops as (n, 2) int64 arrays of (scan line, "
           "point) indices into z. z is the (lines x points) array of drop-cutter heights.");
+    m.def("simplify3d", &simplify3d, py::arg("points"), py::arg("tolerance"),
+          "Indices of the points PathUtils.simplify3dLine keeps for an (N, 3) polyline.");
 }
