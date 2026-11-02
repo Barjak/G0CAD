@@ -1304,10 +1304,11 @@ def pathGeomToLinesPointSet(self, obj, compGeoShp):
     inLine = []
     chkGap = False
     lnCnt = 0
-    ec = len(compGeoShp.Edges)
+    edges = compGeoShp.Edges  # one Python list; .Edges rebuilds every TopoShape on each access
+    ec = len(edges)
     cpa = obj.CutPatternAngle
 
-    edg0 = compGeoShp.Edges[0]
+    edg0 = edges[0]
     p1 = (edg0.Vertexes[0].X, edg0.Vertexes[0].Y)
     p2 = (edg0.Vertexes[1].X, edg0.Vertexes[1].Y)
     if self.CutClimb is True:
@@ -1321,7 +1322,7 @@ def pathGeomToLinesPointSet(self, obj, compGeoShp):
 
     for ei in range(1, ec):
         chkGap = False
-        edg = compGeoShp.Edges[ei]  # Get edge for vertexes
+        edg = edges[ei]  # Get edge for vertexes
         v1 = (edg.Vertexes[0].X, edg.Vertexes[0].Y)  # vertex 0
         v2 = (edg.Vertexes[1].X, edg.Vertexes[1].Y)  # vertex 1
 
@@ -1409,13 +1410,14 @@ def pathGeomToZigzagPointSet(self, obj, compGeoShp):
     inLine = []
     lnCnt = 0
     chkGap = False
-    ec = len(compGeoShp.Edges)
+    edges = compGeoShp.Edges  # one Python list; .Edges rebuilds every TopoShape on each access
+    ec = len(edges)
     dirFlg = 1
 
     if self.CutClimb:
         dirFlg = -1
 
-    edg0 = compGeoShp.Edges[0]
+    edg0 = edges[0]
     p1 = (edg0.Vertexes[0].X, edg0.Vertexes[0].Y)
     p2 = (edg0.Vertexes[1].X, edg0.Vertexes[1].Y)
     if dirFlg == 1:
@@ -1429,7 +1431,7 @@ def pathGeomToZigzagPointSet(self, obj, compGeoShp):
     inLine.append(tup)
 
     for ei in range(1, ec):
-        edg = compGeoShp.Edges[ei]
+        edg = edges[ei]
         v1 = (edg.Vertexes[0].X, edg.Vertexes[0].Y)
         v2 = (edg.Vertexes[1].X, edg.Vertexes[1].Y)
 
@@ -1531,7 +1533,8 @@ def pathGeomToCircularPointSet(self, obj, compGeoShp):
     segEI = []
     isSame = False
     sameRad = None
-    ec = len(compGeoShp.Edges)
+    edges = compGeoShp.Edges  # one Python list; .Edges rebuilds every TopoShape on each access
+    ec = len(edges)
 
     def gapDist(sp, ep):
         X = (ep[0] - sp[0]) ** 2
@@ -1556,7 +1559,7 @@ def pathGeomToCircularPointSet(self, obj, compGeoShp):
 
     # Separate arc data into Loops and Arcs
     for ei in range(0, ec):
-        edg = compGeoShp.Edges[ei]
+        edg = edges[ei]
         if edg.Closed is True:
             stpOvrEI.append(("L", ei, False))
         else:
@@ -1591,12 +1594,12 @@ def pathGeomToCircularPointSet(self, obj, compGeoShp):
         if SO[0] == "A":
             startOnAxis = []
             endOnAxis = []
-            EI = SO[1]  # list of corresponding compGeoShp.Edges indexes
+            EI = SO[1]  # list of corresponding edges indexes
 
             # Identify startOnAxis and endOnAxis arcs
             for i in range(0, len(EI)):
                 ei = EI[i]  # edge index
-                E = compGeoShp.Edges[ei]  # edge object
+                E = edges[ei]  # edge object
                 if abs(self.tmpCOM.y - E.Vertexes[0].Y) < 0.00001:
                     startOnAxis.append((i, ei, E.Vertexes[0]))
                 elif abs(self.tmpCOM.y - E.Vertexes[1].Y) < 0.00001:
@@ -1634,7 +1637,7 @@ def pathGeomToCircularPointSet(self, obj, compGeoShp):
         if SO[0] == "L":  # L = Loop/Ring/Circle
             # Path.Log.debug("SO[0] == 'Loop'")
             lei = SO[1]  # loop Edges index
-            v1 = compGeoShp.Edges[lei].Vertexes[0]
+            v1 = edges[lei].Vertexes[0]
 
             # space = obj.SampleInterval.Value / 10.0
             # space = 0.000001
@@ -1672,8 +1675,8 @@ def pathGeomToCircularPointSet(self, obj, compGeoShp):
 
             if CONN:  # Connected edges(arcs)
                 iE, iS = CONN
-                v1 = compGeoShp.Edges[iE].Vertexes[0]
-                v2 = compGeoShp.Edges[iS].Vertexes[1]
+                v1 = edges[iE].Vertexes[0]
+                v2 = edges[iS].Vertexes[1]
                 sp = (v1.X, v1.Y, 0.0)
                 ep = (v2.X, v2.Y, 0.0)
                 if dirFlg == 1:
@@ -1704,8 +1707,8 @@ def pathGeomToCircularPointSet(self, obj, compGeoShp):
                 if cnt > 0:
                     PRTS.append("BRK")
                     chkGap = True
-                v1 = compGeoShp.Edges[ei].Vertexes[0]
-                v2 = compGeoShp.Edges[ei].Vertexes[1]
+                v1 = edges[ei].Vertexes[0]
+                v2 = edges[ei].Vertexes[1]
                 sp = (v1.X, v1.Y, 0.0)
                 ep = (v2.X, v2.Y, 0.0)
                 if dirFlg == 1:
@@ -1766,17 +1769,18 @@ def pathGeomToSpiralPointSet(obj, compGeoShp):
     LINES = []
     inLine = []
     lnCnt = 0
-    ec = len(compGeoShp.Edges)
+    edges = compGeoShp.Edges  # one Python list; .Edges rebuilds every TopoShape on each access
+    ec = len(edges)
     start = 2
 
     if obj.CutPatternReversed:
-        edg1 = compGeoShp.Edges[
+        edg1 = edges[
             0
         ]  # Skip first edge, as it is the closing edge: center to outer tail
         ec -= 1
         start = 1
     else:
-        edg1 = compGeoShp.Edges[
+        edg1 = edges[
             1
         ]  # Skip first edge, as it is the closing edge: center to outer tail
     p1 = FreeCAD.Vector(edg1.Vertexes[0].X, edg1.Vertexes[0].Y, 0.0)
@@ -1785,7 +1789,7 @@ def pathGeomToSpiralPointSet(obj, compGeoShp):
     inLine.append(tup)
 
     for ei in range(start, ec):  # Skipped first edge, started with second edge above as edg1
-        edg = compGeoShp.Edges[ei]  # Get edge for vertexes
+        edg = edges[ei]  # Get edge for vertexes
         sp = FreeCAD.Vector(
             edg.Vertexes[0].X, edg.Vertexes[0].Y, 0.0
         )  # check point (first / middle point)
