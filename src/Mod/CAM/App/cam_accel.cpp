@@ -34,6 +34,11 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <boost/algorithm/string.hpp>
+
+#include "Command.h"
+#include "CommandPy.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -509,6 +514,40 @@ py::array_t<double> clip_lines(py::list polygons,
     return a;
 }
 
+// commands(name, keys, values) -> list of Path.Command: one command per row of the (N, k)
+// float64 array `values`, with parameter names `keys` (upper-case letters, e.g. "X","Y","F").
+// Equivalent to [Path.Command(name, dict(zip(keys, row))) for row in values] (same Parameters
+// map, same G-code), without a Python dict and the per-key parsing for every command.
+py::list commands(const std::string& name,
+                  const std::vector<std::string>& keys,
+                  py::array_t<double, py::array::c_style | py::array::forcecast> values)
+{
+    if (values.ndim() != 2 || static_cast<size_t>(values.shape(1)) != keys.size()) {
+        throw std::invalid_argument("commands: values must be an (N, len(keys)) array");
+    }
+    const py::ssize_t n = values.shape(0);
+    const size_t k = keys.size();
+    const double* v = values.data();
+    std::string sname = name;
+    boost::to_upper(sname);
+    std::vector<std::string> ukeys(keys);
+    for (std::string& key : ukeys) {
+        boost::to_upper(key);
+    }
+    Path::Command proto;
+    proto.setFromGCode(sname);
+    py::list out;
+    for (py::ssize_t i = 0; i < n; ++i, v += k) {
+        Path::Command* cmd = new Path::Command(proto);
+        for (size_t j = 0; j < k; ++j) {
+            cmd->Parameters[ukeys[j]] = v[j];
+        }
+        PyObject* obj = new Path::CommandPy(cmd);
+        out.append(py::reinterpret_steal<py::object>(obj));
+    }
+    return out;
+}
+
 PYBIND11_MODULE(cam_accel, m)
 {
     m.doc() = "C++ ports of CAM op inner loops: grid-based waterline layer extraction "
@@ -518,6 +557,8 @@ PYBIND11_MODULE(cam_accel, m)
           "point) indices into z. z is the (lines x points) array of drop-cutter heights.");
     m.def("simplify3d", &simplify3d, py::arg("points"), py::arg("tolerance"),
           "Indices of the points PathUtils.simplify3dLine keeps for an (N, 3) polyline.");
+    m.def("commands", &commands, py::arg("name"), py::arg("keys"), py::arg("values"),
+          "List of Path.Command(name, {key: value}) for every row of the (N, k) values array.");
     m.def("clip_lines", &clip_lines, py::arg("polygons"), py::arg("lines"),
           "Parts of the line segments (m, 4) inside the union of the (n, 2) polygons, as an "
           "(k, 5) array of [line index, x0, y0, x1, y1], in line order.");

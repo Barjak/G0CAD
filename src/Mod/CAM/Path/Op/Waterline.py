@@ -1356,7 +1356,7 @@ class ObjectWaterline(PathOp.ObjectOp):
                 for loop in loops:
                     rows = loop[:, 0]
                     cols = loop[:, 1]
-                    commands.extend(self._gridLoopToGcode(obj, layDep, gridX[rows, cols].tolist(), gridY[rows, cols].tolist()))
+                    commands.extend(self._gridLoopToGcode(obj, layDep, gridX[rows, cols], gridY[rows, cols]))
             Path.Log.debug("--All layer scans combined took " + str(time.time() - layTime) + " s")
 
         return commands
@@ -1829,25 +1829,29 @@ class ObjectWaterline(PathOp.ObjectOp):
         its quirk of skipping the second point and repeating the last one (its 'nxt' Vector is
         the same object as 'pnt' from the second iteration on)."""
         output = []
-        if not xs:
+        n = len(xs)
+        if n == 0:
             return output
+        x0, y0 = float(xs[0]), float(ys[0])
 
         # Position cutter to begin loop
         if self.layerEndPnt.x == 0 and self.layerEndPnt.y == 0:  # First to Clearance Height
             output.append(Path.Command("G0", {"Z": obj.ClearanceHeight.Value, "F": self.vertRapid}))
         else:
             output.append(Path.Command("G0", {"Z": obj.SafeHeight.Value, "F": self.vertRapid}))
-        output.append(Path.Command("G0", {"X": xs[0], "Y": ys[0], "F": self.horizRapid}))
+        output.append(Path.Command("G0", {"X": x0, "Y": y0, "F": self.horizRapid}))
         output.append(Path.Command("G1", {"Z": layDep, "F": self.vertFeed}))
 
-        feed = self.horizFeed
-        output.append(Path.Command("G1", {"X": xs[0], "Y": ys[0], "F": feed}))
-        n = len(xs)
+        # the cut: point 0, points 2..n-1, point n-1 again (the _loopToGcode sequence), built
+        # as one batch of G1 commands in C++
+        idx = numpy.concatenate(([0], numpy.arange(2, n), [n - 1])) if n > 1 else numpy.array([0])
+        values = numpy.empty((len(idx), 3))
+        values[:, 0] = xs[idx]
+        values[:, 1] = ys[idx]
+        values[:, 2] = self.horizFeed
+        output.extend(cam_accel.commands("G1", ["X", "Y", "F"], values))
         if n > 1:
-            for i in range(2, n):
-                output.append(Path.Command("G1", {"X": xs[i], "Y": ys[i], "F": feed}))
-            output.append(Path.Command("G1", {"X": xs[n - 1], "Y": ys[n - 1], "F": feed}))
-            self.layerEndPnt = FreeCAD.Vector(xs[n - 1], ys[n - 1], layDep)
+            self.layerEndPnt = FreeCAD.Vector(float(xs[n - 1]), float(ys[n - 1]), layDep)
         else:
             self.layerEndPnt = FreeCAD.Vector(0.0, 0.0, 0.0)
         return output

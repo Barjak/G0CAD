@@ -1476,7 +1476,10 @@ class ObjectSurface(PathOp.ObjectOp):
             # (n, 3) scan line: the same Ramer-Douglas-Peucker pass as simplify3dLine, in C++
             if obj.OptimizeLinearPaths:
                 points = points[cam_accel.simplify3d(points, obj.LinearDeflection.Value)]
-            return [Path.Command("G1", {"X": x, "Y": y, "Z": z, "F": feed}) for x, y, z in points.tolist()]
+            values = numpy.empty((len(points), 4))
+            values[:, :3] = points
+            values[:, 3] = feed
+            return cam_accel.commands("G1", ["X", "Y", "Z", "F"], values)
         if obj.OptimizeLinearPaths:
             points = PathUtils.simplify3dLine(points, tolerance=obj.LinearDeflection.Value)
         # Begin processing ocl points list into gcode
