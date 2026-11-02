@@ -20,6 +20,7 @@
 ################################################################################
 
 import FreeCAD
+import time
 from PathScripts.PathUtils import waiting_effects
 from PySide.QtCore import QT_TRANSLATE_NOOP
 import Constants
@@ -1538,7 +1539,15 @@ class ObjectOp:
                 delattr(self, attr)
 
         obj.Path = path
-        obj.CycleTime = getCycleTimeEstimate(obj)
+        # one pass over the path: the job total reuses this op's seconds instead of walking
+        # every op's path again (which made a job regeneration quadratic in its path size)
+        seconds = getCycleTimeEstimate(obj, formatted=False)
+        if isinstance(seconds, (int, float)):
+            self._cycleSeconds = seconds
+            obj.CycleTime = time.strftime("%H:%M:%S", time.gmtime(seconds))
+        else:
+            self._cycleSeconds = None
+            obj.CycleTime = seconds
         self.job.Proxy.getCycleTime()
 
     def addBase(self, obj, base, sub):

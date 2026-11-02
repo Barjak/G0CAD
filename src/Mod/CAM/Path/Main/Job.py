@@ -1079,7 +1079,10 @@ class ObjectJob:
         seconds = 0
         errorStr = ""
         for op in getOperations(self.obj):
-            result = getCycleTimeEstimate(op, formatted=False)
+            # ops cache their seconds when they recompute (Path.Op.Base.execute)
+            result = getattr(getattr(op, "Proxy", None), "_cycleSeconds", None)
+            if not isinstance(result, (int, float)):
+                result = getCycleTimeEstimate(op, formatted=False)
             if isinstance(result, (int, float)):
                 seconds += result
             else:
