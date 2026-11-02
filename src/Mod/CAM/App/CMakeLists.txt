@@ -172,3 +172,18 @@ SET_BIN_DIR(surface_generator)
 SET_PYTHON_PREFIX_SUFFIX(surface_generator)
 
 INSTALL(TARGETS surface_generator DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+# waterline_grid: C++ port of the Waterline op's grid-based layer extraction
+find_package(OpenMP COMPONENTS CXX)
+add_library(waterline_grid SHARED waterline_grid.cpp)
+target_include_directories(waterline_grid PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${pybind11_INCLUDE_DIR})
+target_link_libraries(waterline_grid PRIVATE pybind11::module Python3::Python)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(waterline_grid PRIVATE OpenMP::OpenMP_CXX)
+endif()
+target_compile_warn_error(waterline_grid)
+
+SET_BIN_DIR(waterline_grid)
+SET_PYTHON_PREFIX_SUFFIX(waterline_grid)
+
+INSTALL(TARGETS waterline_grid DESTINATION ${CMAKE_INSTALL_LIBDIR})

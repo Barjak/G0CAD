@@ -49,6 +49,8 @@ import Path.Op.SurfaceSupport as PathSurfaceSupport
 import PathScripts.PathUtils as PathUtils
 import math
 import time
+import numpy
+import waterline_grid
 from PySide.QtCore import QT_TRANSLATE_NOOP
 
 # lazily loaded modules
@@ -971,9 +973,8 @@ class ObjectWaterline(PathOp.ObjectOp):
                             )
                         )
                         Path.Log.info("Working on Model.Group[{}]: {}".format(m, Mdl.Label))
-                    # make stock-model-voidShapes STL model for avoidance detection on transitions
-                    if obj.Algorithm == "OCL Dropcutter" or obj.Algorithm == "OCL Adaptive":
-                        PathSurfaceSupport._makeSafeSTL(self, obj, m, FACES[m], VOIDS[m], ocl)
+                    # (the stock-model-voidShapes "safe" STL for transition avoidance is not used
+                    # by any Waterline algorithm, so it is not built)
                     # Process model/faces - OCL objects must be ready
                     CMDS.extend(self._processWaterlineAreas(JOB, obj, m, FACES[m], VOIDS[m]))
 
@@ -1327,36 +1328,35 @@ class ObjectWaterline(PathOp.ObjectOp):
             bbLength = math.fabs(ymax - ymin)
             numScanLines = Path.Geom.ceil(bbLength / smplInt) + 1
 
-            # Run Scan (Grid  based)
+            # Run Scan (Grid  based): (N, 3) array of CL points, scan line by scan line
             fd = depthparams[-1]
             oclScan = self._waterlineDropCutScan(stl, smplInt, xmin, xmax, ymin, fd, numScanLines)
-            oclScan = [FreeCAD.Vector(P.x, P.y, P.z + depOfst) for P in oclScan]
 
-            # Convert point list to grid (scanLines)
+            # Convert point array to grid (scanLines x pntsPerLine)
             lenOS = len(oclScan)
             ptPrLn = int(lenOS / numScanLines)
-            scanLines = []
-            for L in range(0, numScanLines):
-                scanLines.append([])
-                for P in range(0, ptPrLn):
-                    pi = L * ptPrLn + P
-                    scanLines[L].append(oclScan[pi])
+            grid = oclScan[: numScanLines * ptPrLn].reshape(numScanLines, ptPrLn, 3)
+            gridX = grid[:, :, 0]
+            gridY = grid[:, :, 1]
+            gridZ = grid[:, :, 2] + depOfst
 
-            # Extract Waterline Layers Iteratively
-            lenSL = len(scanLines)
-            pntsPerLine = len(scanLines[0])
+            # Extract Waterline Layers (all layers at once, in C++; see waterline_grid.cpp)
+            lenSL = numScanLines
+            pntsPerLine = ptPrLn
             msg = "--OCL scan: " + str(lenSL * pntsPerLine) + " points, with "
             msg += str(numScanLines) + " lines and " + str(pntsPerLine) + " pts/line"
             Path.Log.debug(msg)
 
-            lyr = 0
-            cmds = []
             layTime = time.time()
             self.topoMap = []
-            for layDep in depthparams:
-                cmds = self._getWaterline(obj, scanLines, layDep, lyr, lenSL, pntsPerLine)
-                commands.extend(cmds)
-                lyr += 1
+            layers = waterline_grid.extract_layers(gridZ, numpy.array(depthparams, dtype=float), bool(self.CutClimb))
+            Path.Log.debug("--All layer extractions took " + str(time.time() - layTime) + " s")
+            for lyr, (layDep, loops) in enumerate(zip(depthparams, layers)):
+                Path.Log.debug("Layer " + str(lyr) + ": " + str(len(loops)) + " loops.")
+                for loop in loops:
+                    rows = loop[:, 0]
+                    cols = loop[:, 1]
+                    commands.extend(self._gridLoopToGcode(obj, layDep, gridX[rows, cols].tolist(), gridY[rows, cols].tolist()))
             Path.Log.debug("--All layer scans combined took " + str(time.time() - layTime) + " s")
 
         return commands
@@ -1381,8 +1381,8 @@ class ObjectWaterline(PathOp.ObjectOp):
         pdc.setPath(path)
         pdc.run()  # run drop-cutter on the path
 
-        # return the list of points
-        return pdc.getCLPoints()
+        # return the points as an (N, 3) float64 array
+        return pdc.getCLPointsArray()
 
     def _waterlineAdaptiveScan(self, stl, smplInt, minSmplInt, zheights, depOfst):
         """Perform OCL Adaptive scan for waterline purpose."""
@@ -1821,6 +1821,35 @@ class ObjectWaterline(PathOp.ObjectOp):
         # Save layer end point for use in transitioning to next layer
         self.layerEndPnt = pnt
 
+        return output
+
+    def _gridLoopToGcode(self, obj, layDep, xs, ys):
+        """_gridLoopToGcode(obj, layDep, xs, ys) ... Convert a grid waterline loop (coordinate
+        lists) to Gcode. Emits exactly what _loopToGcode emits for a Dropcutter loop, including
+        its quirk of skipping the second point and repeating the last one (its 'nxt' Vector is
+        the same object as 'pnt' from the second iteration on)."""
+        output = []
+        if not xs:
+            return output
+
+        # Position cutter to begin loop
+        if self.layerEndPnt.x == 0 and self.layerEndPnt.y == 0:  # First to Clearance Height
+            output.append(Path.Command("G0", {"Z": obj.ClearanceHeight.Value, "F": self.vertRapid}))
+        else:
+            output.append(Path.Command("G0", {"Z": obj.SafeHeight.Value, "F": self.vertRapid}))
+        output.append(Path.Command("G0", {"X": xs[0], "Y": ys[0], "F": self.horizRapid}))
+        output.append(Path.Command("G1", {"Z": layDep, "F": self.vertFeed}))
+
+        feed = self.horizFeed
+        output.append(Path.Command("G1", {"X": xs[0], "Y": ys[0], "F": feed}))
+        n = len(xs)
+        if n > 1:
+            for i in range(2, n):
+                output.append(Path.Command("G1", {"X": xs[i], "Y": ys[i], "F": feed}))
+            output.append(Path.Command("G1", {"X": xs[n - 1], "Y": ys[n - 1], "F": feed}))
+            self.layerEndPnt = FreeCAD.Vector(xs[n - 1], ys[n - 1], layDep)
+        else:
+            self.layerEndPnt = FreeCAD.Vector(0.0, 0.0, 0.0)
         return output
 
     # Experimental waterline functions

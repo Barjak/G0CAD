@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+/***************************************************************************
+ *   Copyright (c) 2026 FreeCAD project contributors                        *
+ *                                                                         *
+ *   This file is part of FreeCAD.                                         *
+ *                                                                         *
+ *   FreeCAD is free software: you can redistribute it and/or modify it    *
+ *   under the terms of the GNU Lesser General Public License as           *
+ *   published by the Free Software Foundation, either version 2.1 of the  *
+ *   License, or (at your option) any later version.                       *
+ *                                                                         *
+ *   FreeCAD is distributed in the hope that it will be useful, but        *
+ *   WITHOUT ANY WARRANTY; without even the implied warranty of            *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU      *
+ *   Lesser General Public License for more details.                       *
+ *                                                                         *
+ *   You should have received a copy of the GNU Lesser General Public      *
+ *   License along with FreeCAD. If not, see                               *
+ *   <https://www.gnu.org/licenses/>.                                      *
+ *                                                                         *
+ **************************************************************************/
+
+// waterline_grid: the Waterline op's grid-based layer extraction, ported from
+// Path/Op/Waterline.py (_createTopoMap, _bufferTopoMap, _highlightWaterline,
+// _extractWaterlines, _trackLoop, _findNextWlPoint) statement by statement so
+// that the loops it returns are identical to the Python original. The Python
+// version walked every cell of the drop-cutter grid several times per layer in
+// interpreted loops (minutes for a 10 M-cell scan with 50 layers); this does the
+// same work in C++, with layers processed in parallel.
+
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace py = pybind11;
+
+namespace
+{
+
+// Direction tables of _extractWaterlines: 8 neighbours repeated 3 times,
+// clockwise or counter-clockwise depending on the cut mode.
+const int lC_climb[24] = {-1, -1, -1, 0, 1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0};
+const int pC_climb[24] = {-1, 0, 1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0, -1, -1};
+const int lC_conv[24] = {1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0, -1, -1, -1, 0};
+const int pC_conv[24] = {-1, 0, 1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0, -1, -1, -1, 0, 1, 1, 1, 0, -1, -1};
+
+// A topo map with a one-cell border of zeros: rows = lenSL + 2, cols = pntsPerLine + 2.
+struct TopoMap
+{
+    long rows, cols;
+    std::vector<uint8_t> v;
+    TopoMap(long r, long c)
+        : rows(r)
+        , cols(c)
+        , v(static_cast<size_t>(r) * c, 0)
+    {}
+    uint8_t& at(long l, long p)
+    {
+        return v[static_cast<size_t>(l) * cols + p];
+    }
+    uint8_t at(long l, long p) const
+    {
+        return v[static_cast<size_t>(l) * cols + p];
+    }
+};
+
+// _createTopoMap + _bufferTopoMap: 2 where the scan is above the layer, else 0, bordered by 0.
+void createTopoMap(const double* z, long lenSL, long pntsPerLine, double layDep, TopoMap& TM)
+{
+    for (long L = 0; L < lenSL; ++L) {
+        const double* row = z + static_cast<size_t>(L) * pntsPerLine;
+        uint8_t* out = &TM.at(L + 1, 1);
+        for (long P = 0; P < pntsPerLine; ++P) {
+            out[P] = row[P] > layDep ? 2 : 0;
+        }
+    }
+}
+
+// _highlightWaterline(extraMaterial=4, insCorn=9), same passes in the same order.
+void highlightWaterline(TopoMap& TM, uint8_t extraMaterial, uint8_t insCorn)
+{
+    const long lastPnt = TM.cols - 1;
+    const long lastLn = TM.rows - 1;
+
+    // ("--Convert parallel data to ridges")
+    for (long lin = 1; lin < lastLn; ++lin) {
+        uint8_t* row = &TM.at(lin, 0);
+        for (long pt = 1; pt < lastPnt; ++pt) {
+            if (row[pt] == 0) {
+                if (row[pt + 1] == 2) {  // step up
+                    row[pt] = 1;
+                }
+                if (row[pt - 1] == 2) {  // step down
+                    row[pt] = 1;
+                }
+            }
+        }
+    }
+
+    // ("--Convert perpendicular data to ridges and highlight ridges")
+    for (long pt = 1; pt < lastPnt; ++pt) {
+        int highFlag = 0;
+        for (long lin = 1; lin < lastLn; ++lin) {
+            if (TM.at(lin, pt) == 0) {
+                highFlag = 0;
+                if (TM.at(lin + 1, pt) == 2) {  // step up
+                    TM.at(lin, pt) = 1;
+                }
+                if (TM.at(lin - 1, pt) == 2) {  // step down
+                    TM.at(lin, pt) = 1;
+                }
+            }
+            else if (TM.at(lin, pt) == 2) {
+                highFlag += 1;
+                if (highFlag == 3) {
+                    if (TM.at(lin - 1, pt - 1) < 2 || TM.at(lin - 1, pt + 1) < 2) {
+                        highFlag = 2;
+                    }
+                    else {
+                        TM.at(lin - 1, pt) = extraMaterial;
+                        highFlag = 2;
+                    }
+                }
+            }
+        }
+    }
+
+    // ("--Square corners")
+    for (long pt = 1; pt < lastPnt; ++pt) {
+        for (long lin = 1; lin < lastLn; ++lin) {
+            if (TM.at(lin, pt) == 1) {  // point == 1
+                bool cont = true;
+                if (TM.at(lin + 1, pt) == 0) {          // forward == 0
+                    if (TM.at(lin + 1, pt - 1) == 1) {  // forward left == 1
+                        if (TM.at(lin, pt - 1) == 2) {  // left == 2
+                            TM.at(lin + 1, pt) = 1;     // square the corner
+                            cont = false;
+                        }
+                    }
+                    if (cont && TM.at(lin + 1, pt + 1) == 1) {  // forward right == 1
+                        if (TM.at(lin, pt + 1) == 2) {          // right == 2
+                            TM.at(lin + 1, pt) = 1;             // square the corner
+                        }
+                    }
+                    cont = true;
+                }
+                if (TM.at(lin - 1, pt) == 0) {          // back == 0
+                    if (TM.at(lin - 1, pt - 1) == 1) {  // back left == 1
+                        if (TM.at(lin, pt - 1) == 2) {  // left == 2
+                            TM.at(lin - 1, pt) = 1;     // square the corner
+                            cont = false;
+                        }
+                    }
+                    if (cont && TM.at(lin - 1, pt + 1) == 1) {  // back right == 1
+                        if (TM.at(lin, pt + 1) == 2) {          // right == 2
+                            TM.at(lin - 1, pt) = 1;             // square the corner
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // remove inside corners
+    for (long pt = 1; pt < lastPnt; ++pt) {
+        for (long lin = 1; lin < lastLn; ++lin) {
+            if (TM.at(lin, pt) == 1) {  // point == 1
+                if (TM.at(lin, pt + 1) == 1) {
+                    if (TM.at(lin - 1, pt + 1) == 1 || TM.at(lin + 1, pt + 1) == 1) {
+                        TM.at(lin, pt + 1) = insCorn;
+                    }
+                }
+                else if (TM.at(lin, pt - 1) == 1) {
+                    if (TM.at(lin - 1, pt - 1) == 1 || TM.at(lin + 1, pt - 1) == 1) {
+                        TM.at(lin, pt - 1) = insCorn;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Next
+{
+    long l, p;
+    int num;
+};
+
+// _findNextWlPoint
+Next findNextWlPoint(const TopoMap& TM, const int* lC, const int* pC, long cl, long cp, long pl, long pp)
+{
+    const long dl = cl - pl;
+    const long dp = cp - pp;
+    int num = 0;
+    int i = 3;
+    int s = 0;
+    int mtch = 0;
+    bool found = false;
+    while (mtch < 8) {  // check all 8 points around current point
+        if (lC[i] == dl) {
+            if (pC[i] == dp) {
+                s = i - 3;
+                found = true;
+                // Check for y branch where current point is connection between branches
+                for (int y = 1; y < mtch; ++y) {
+                    if (lC[i + y] == dl) {
+                        if (pC[i + y] == dp) {
+                            num = 1;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        i += 1;
+        mtch += 1;
+    }
+    if (!found) {
+        return {cl, cp, num};
+    }
+    for (int r = 0; r < 8; ++r) {
+        const long l = cl + lC[s + r];
+        const long p = cp + pC[s + r];
+        if (TM.at(l, p) == 1) {
+            return {l, p, num};
+        }
+    }
+    return {cl, cp, num};
+}
+
+// _trackLoop: appends (L-1, P-1) grid indices (unbuffered coordinates) to loop.
+void trackLoop(TopoMap& TM, const int* lC, const int* pC, long L, long P, std::vector<long>& loop)
+{
+    loop.clear();
+    loop.push_back(L - 1);
+    loop.push_back(P - 1);
+    long curL = L, curP = P;
+    long prvL = L, prvP = P - 1;
+    bool follow = true;
+    long ptc = 0;
+    const long ptLmt = 200000;
+    while (follow) {
+        ptc += 1;
+        if (ptc > ptLmt) {
+            break;  // Python: debug message, stop following
+        }
+        const Next nxt = findNextWlPoint(TM, lC, pC, curL, curP, prvL, prvP);
+        loop.push_back(nxt.l - 1);
+        loop.push_back(nxt.p - 1);
+        TM.at(nxt.l, nxt.p) = static_cast<uint8_t>(nxt.num);  // Mute the point, if not Y stem
+        if (nxt.l == L && nxt.p == P) {  // loop complete
+            follow = false;
+        }
+        else if (nxt.l == curL && nxt.p == curP) {  // line cannot be detected
+            follow = false;
+        }
+        prvL = curL;
+        prvP = curP;
+        curL = nxt.l;
+        curP = nxt.p;
+    }
+}
+
+// _extractWaterlines: up to 5 scans of the map, each tracing every remaining 1 cell.
+void extractWaterlines(TopoMap& TM, bool climb, std::vector<std::vector<long>>& loops)
+{
+    const int* lC = climb ? lC_climb : lC_conv;
+    const int* pC = climb ? pC_climb : pC_conv;
+    const long lastPnt = TM.cols - 1;
+    const long lastLn = TM.rows - 1;
+    const int maxSrchs = 5;
+    int srchCnt = 1;
+    bool srch = true;
+    std::vector<long> loop;
+    while (srch) {
+        srch = false;
+        if (srchCnt > maxSrchs) {
+            break;
+        }
+        for (long L = 1; L < lastLn; ++L) {
+            for (long P = 1; P < lastPnt; ++P) {
+                if (TM.at(L, P) == 1) {
+                    srch = true;
+                    trackLoop(TM, lC, pC, L, P, loop);
+                    TM.at(L, P) = 0;  // Mute the starting point
+                    loops.push_back(loop);
+                }
+            }
+        }
+        srchCnt += 1;
+    }
+}
+
+}  // namespace
+
+// extract_layers(z, lay_deps, climb) -> [[ (n_i, 2) int64 arrays of (row, col) ], ...] per layer.
+// z: (lenSL, pntsPerLine) float64 drop-cutter heights (depth offset already applied).
+py::list extract_layers(py::array_t<double, py::array::c_style | py::array::forcecast> z,
+                        py::array_t<double, py::array::c_style | py::array::forcecast> layDeps,
+                        bool climb)
+{
+    if (z.ndim() != 2) {
+        throw std::invalid_argument("extract_layers: z must be a 2-D array (scan lines x points)");
+    }
+    const long lenSL = static_cast<long>(z.shape(0));
+    const long pntsPerLine = static_cast<long>(z.shape(1));
+    const double* zp = z.data();
+    const long nLayers = static_cast<long>(layDeps.size());
+    const double* deps = layDeps.data();
+
+    std::vector<std::vector<std::vector<long>>> perLayer(nLayers);
+    {
+        py::gil_scoped_release release;
+#pragma omp parallel for schedule(dynamic, 1)
+        for (long i = 0; i < nLayers; ++i) {
+            TopoMap TM(lenSL + 2, pntsPerLine + 2);
+            createTopoMap(zp, lenSL, pntsPerLine, deps[i], TM);
+            highlightWaterline(TM, 4, 9);
+            extractWaterlines(TM, climb, perLayer[i]);
+        }
+    }
+
+    py::list result;
+    for (long i = 0; i < nLayers; ++i) {
+        py::list layer;
+        for (const std::vector<long>& loop : perLayer[i]) {
+            py::array_t<int64_t> a({static_cast<py::ssize_t>(loop.size() / 2), static_cast<py::ssize_t>(2)});
+            int64_t* d = a.mutable_data();
+            for (size_t k = 0; k < loop.size(); ++k) {
+                d[k] = static_cast<int64_t>(loop[k]);
+            }
+            layer.append(a);
+        }
+        result.append(layer);
+    }
+    return result;
+}
+
+PYBIND11_MODULE(waterline_grid, m)
+{
+    m.doc() = "Grid-based waterline layer extraction for the CAM Waterline op (C++ port of the "
+              "topo-map algorithm in Path/Op/Waterline.py)";
+    m.def("extract_layers", &extract_layers, py::arg("z"), py::arg("lay_deps"), py::arg("climb"),
+          "Return, for each layer depth, the list of loops as (n, 2) int64 arrays of (scan line, "
+          "point) indices into z. z is the (lines x points) array of drop-cutter heights.");
+}
