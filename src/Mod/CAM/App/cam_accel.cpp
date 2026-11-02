@@ -417,6 +417,98 @@ py::array_t<int64_t> simplify3d(py::array_t<double, py::array::c_style | py::arr
     return a;
 }
 
+// clip_lines(polygons, lines) -> (k, 5) float64 array of [line index, x0, y0, x1, y1]:
+// the parts of each line segment (x0,y0)-(x1,y1) that lie inside the union of the closed
+// polygons (even-odd rule; a point is inside when the ray from it crosses an odd number of
+// polygon edges). Replaces Part's `face.common(lines)` for planar polygonal regions:
+// segments come out in line order and, within a line, in the line's direction.
+py::array_t<double> clip_lines(py::list polygons,
+                               py::array_t<double, py::array::c_style | py::array::forcecast> lines)
+{
+    struct Edge
+    {
+        double x0, y0, x1, y1;
+    };
+    std::vector<Edge> edges;
+    double bxmin = 1e300, bxmax = -1e300, bymin = 1e300, bymax = -1e300;
+    for (py::handle h : polygons) {
+        py::array_t<double, py::array::c_style | py::array::forcecast> poly = py::cast<py::array_t<double, py::array::c_style | py::array::forcecast>>(h);
+        if (poly.ndim() != 2 || poly.shape(1) != 2 || poly.shape(0) < 3) {
+            throw std::invalid_argument("clip_lines: each polygon must be an (n >= 3, 2) array");
+        }
+        const long n = static_cast<long>(poly.shape(0));
+        const double* P = poly.data();
+        for (long i = 0; i < n; ++i) {
+            const long j = (i + 1) % n;
+            Edge e {P[2 * i], P[2 * i + 1], P[2 * j], P[2 * j + 1]};
+            if (e.x0 == e.x1 && e.y0 == e.y1) {
+                continue;
+            }
+            edges.push_back(e);
+            bxmin = std::min(bxmin, std::min(e.x0, e.x1));
+            bxmax = std::max(bxmax, std::max(e.x0, e.x1));
+            bymin = std::min(bymin, std::min(e.y0, e.y1));
+            bymax = std::max(bymax, std::max(e.y0, e.y1));
+        }
+    }
+    if (lines.ndim() != 2 || lines.shape(1) != 4) {
+        throw std::invalid_argument("clip_lines: lines must be an (m, 4) array of x0 y0 x1 y1");
+    }
+    const long m = static_cast<long>(lines.shape(0));
+    const double* L = lines.data();
+    std::vector<double> out;
+    std::vector<double> ts;
+    for (long li = 0; li < m; ++li) {
+        const double ax = L[4 * li], ay = L[4 * li + 1], bx = L[4 * li + 2], by = L[4 * li + 3];
+        const double dx = bx - ax, dy = by - ay;
+        if (std::max(ax, bx) < bxmin || std::min(ax, bx) > bxmax || std::max(ay, by) < bymin || std::min(ay, by) > bymax) {
+            continue;
+        }
+        // Crossing parameters along the line. An edge counts when its endpoints are on
+        // strictly different sides of the line under the half-open rule (side(p0) > 0) !=
+        // (side(p1) > 0), so a vertex exactly on the line is counted once, not twice.
+        ts.clear();
+        for (const Edge& e : edges) {
+            const double s0 = dx * (e.y0 - ay) - dy * (e.x0 - ax);
+            const double s1 = dx * (e.y1 - ay) - dy * (e.x1 - ax);
+            if ((s0 > 0) == (s1 > 0)) {
+                continue;
+            }
+            // intersection parameter on the line: solve a + t*d = e0 + u*(e1 - e0)
+            const double ex = e.x1 - e.x0, ey = e.y1 - e.y0;
+            const double den = dx * ey - dy * ex;
+            if (den == 0) {
+                continue;
+            }
+            const double t = ((e.x0 - ax) * ey - (e.y0 - ay) * ex) / den;
+            ts.push_back(t);
+        }
+        if (ts.size() < 2) {
+            continue;
+        }
+        std::sort(ts.begin(), ts.end());
+        // even-odd: inside between crossings 0-1, 2-3, ...; clip to the segment [0, 1]
+        for (size_t k = 0; k + 1 < ts.size(); k += 2) {
+            double t0 = std::max(ts[k], 0.0), t1 = std::min(ts[k + 1], 1.0);
+            if (t1 <= t0) {
+                continue;
+            }
+            const double x0 = (t0 == 0.0) ? ax : ax + t0 * dx;
+            const double y0 = (t0 == 0.0) ? ay : ay + t0 * dy;
+            const double x1 = (t1 == 1.0) ? bx : ax + t1 * dx;
+            const double y1 = (t1 == 1.0) ? by : ay + t1 * dy;
+            out.push_back(static_cast<double>(li));
+            out.push_back(x0);
+            out.push_back(y0);
+            out.push_back(x1);
+            out.push_back(y1);
+        }
+    }
+    py::array_t<double> a({static_cast<py::ssize_t>(out.size() / 5), static_cast<py::ssize_t>(5)});
+    std::copy(out.begin(), out.end(), a.mutable_data());
+    return a;
+}
+
 PYBIND11_MODULE(cam_accel, m)
 {
     m.doc() = "C++ ports of CAM op inner loops: grid-based waterline layer extraction "
@@ -426,4 +518,7 @@ PYBIND11_MODULE(cam_accel, m)
           "point) indices into z. z is the (lines x points) array of drop-cutter heights.");
     m.def("simplify3d", &simplify3d, py::arg("points"), py::arg("tolerance"),
           "Indices of the points PathUtils.simplify3dLine keeps for an (N, 3) polyline.");
+    m.def("clip_lines", &clip_lines, py::arg("polygons"), py::arg("lines"),
+          "Parts of the line segments (m, 4) inside the union of the (n, 2) polygons, as an "
+          "(k, 5) array of [line index, x0, y0, x1, y1], in line order.");
 }
