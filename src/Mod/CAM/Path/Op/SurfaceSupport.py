@@ -34,6 +34,7 @@ import Path.Op.Util as PathOpUtil
 import PathScripts.PathUtils as PathUtils
 from Path.Tool.shape import ToolBitShape
 import math
+import numpy
 
 # lazily loaded modules
 from lazy_loader.lazy_loader import LazyLoader
@@ -1265,7 +1266,7 @@ def _makeSTL(model, obj, ocl, model_type=None):
         ang_def = 0.15
 
     if model_type == "M":
-        facets = model.Mesh.Facets.Points
+        mesh = model.Mesh
     else:
         if hasattr(model, "Shape"):
             shape = model.Shape
@@ -1278,18 +1279,12 @@ def _makeSTL(model, obj, ocl, model_type=None):
             LinearDeflection=lin_def,
             AngularDeflection=ang_def,
         )
-        vertices = [point.Vector for point in mesh.Points]
-        facet_indices = [facet.PointIndices for facet in mesh.Facets]
-        facets = ((vertices[f[0]], vertices[f[1]], vertices[f[2]]) for f in facet_indices)
+    # Hand the triangles to OCL as one (F, 3, 3) array instead of 3 Points + 1 Triangle object each
+    points, facets = mesh.Topology
+    verts = numpy.array(points, dtype=float).reshape(-1, 3)
+    idx = numpy.array(facets, dtype=numpy.int64).reshape(-1, 3)
     stl = ocl.STLSurf()
-    for tri in facets:
-        v1, v2, v3 = tri
-        t = ocl.Triangle(
-            ocl.Point(v1[0], v1[1], v1[2]),
-            ocl.Point(v2[0], v2[1], v2[2]),
-            ocl.Point(v3[0], v3[1], v3[2]),
-        )
-        stl.addTriangle(t)
+    stl.addTriangles(verts[idx])
     return stl
 
 

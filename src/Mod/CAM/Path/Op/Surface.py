@@ -934,8 +934,10 @@ class ObjectSurface(PathOp.ObjectOp):
                                 {"Z": obj.ClearanceHeight.Value, "F": self.vertRapid},
                             )
                         )
-                    # make stock-model-voidShapes STL model for avoidance detection on transitions
-                    PathSurfaceSupport._makeSafeSTL(self, obj, idx, FACES[idx], VOIDS[idx], ocl)
+                    # make stock-model-voidShapes STL model for avoidance detection on transitions;
+                    # only _stepTransitionCmds reads it, and only with OptimizeStepOverTransitions
+                    if obj.OptimizeStepOverTransitions:
+                        PathSurfaceSupport._makeSafeSTL(self, obj, idx, FACES[idx], VOIDS[idx], ocl)
                     # Process model/faces - OCL objects must be ready
                     CMDS.extend(self._processCutAreas(JOB, obj, idx, FACES[idx], VOIDS[idx]))
                 else:
@@ -1108,12 +1110,14 @@ class ObjectSurface(PathOp.ObjectOp):
             obj.SampleInterval.Value,
             self.cutter,
         )
-        safePDC = self._planarGetPDC(
-            self.safeSTLs[mdlIdx],
-            depthparams[lenDP - 1],
-            obj.SampleInterval.Value,
-            self.cutter,
-        )
+        safePDC = None
+        if self.safeSTLs[mdlIdx]:
+            safePDC = self._planarGetPDC(
+                self.safeSTLs[mdlIdx],
+                depthparams[lenDP - 1],
+                obj.SampleInterval.Value,
+                self.cutter,
+            )
 
         profScan = []
         if obj.ProfileEdges != "None":
@@ -1262,14 +1266,29 @@ class ObjectSurface(PathOp.ObjectOp):
             elif obj.CutPattern == "Spiral":
                 PNTSET = PathSurfaceSupport.pathGeomToSpiralPointSet(obj, pathGeom)
 
+            # One drop-cutter run for every line of every step-over (one OpenMP region and one
+            # kd-tree pass instead of one short, badly balanced run per line). Each CL point is
+            # computed independently, so the result per line is the same as a run per line.
+            path = ocl.Path()
+            for STEP in PNTSET:
+                for LN in STEP:
+                    if LN != "BRK":
+                        # D format is ((p1, p2), (p3, p4))
+                        A, B = LN
+                        path.append(ocl.Line(ocl.Point(A[0], A[1], 0), ocl.Point(B[0], B[1], 0)))
+            pdc.setPath(path)
+            pdc.run()
+            CLP = pdc.getCLPointsArray()
+            offsets = pdc.getSpanOffsets().tolist()
+            span = 0
             for STEP in PNTSET:
                 for LN in STEP:
                     if LN == "BRK":
                         stpOvr.append(LN)
                     else:
-                        # D format is ((p1, p2), (p3, p4))
-                        A, B = LN
-                        stpOvr.append(self._planarDropCutScan(pdc, A, B))
+                        seg = CLP[offsets[span] : offsets[span + 1]].tolist()
+                        span += 1
+                        stpOvr.append([FreeCAD.Vector(x, y, z) for x, y, z in seg])
                 SCANS.append(stpOvr)
                 stpOvr = []
         elif obj.CutPattern in ["Circular", "CircularZigZag"]:
