@@ -1131,11 +1131,25 @@ def _workingEdgeHelperRoughing(op, obj, depths):
             # Split up into individual faces if any are disjoint, then update
             # insideRegions- either by adding a new entry OR by updating the depth
             # of an existing entry
+            fBB = None
             for f in finalCut.Faces:
                 addNew = True
+                fBB = f.BoundBox
+                fArea = f.Area
                 # Brute-force search all existing regions to see if any are the same
                 for rdict in insideRegions:
-                    # FIXME: Smarter way to do this than a full cut operation?
+                    # "Same" means region - f is empty, which needs region's bounding box
+                    # and area inside f's; test those first (0.01 mm slack, far above any
+                    # OCCT tolerance) so the boolean only runs for plausible matches.
+                    rBB = rdict["region"].BoundBox
+                    if (
+                        rBB.XMin < fBB.XMin - 0.01
+                        or rBB.XMax > fBB.XMax + 0.01
+                        or rBB.YMin < fBB.YMin - 0.01
+                        or rBB.YMax > fBB.YMax + 0.01
+                        or rdict["region"].Area > fArea + 0.01 * (rBB.XLength + rBB.YLength)
+                    ):
+                        continue
                     if not rdict["region"].cut(f).Wires:
                         rdict["depths"].append(depth)
                         addNew = False
@@ -1281,11 +1295,25 @@ def _workingEdgeHelperManual(op, obj, depths):
             # Split up into individual faces if any are disjoint, then update
             # insideRegions- either by adding a new entry OR by updating the depth
             # of an existing entry
+            fBB = None
             for f in finalCut.Faces:
                 addNew = True
+                fBB = f.BoundBox
+                fArea = f.Area
                 # Brute-force search all existing regions to see if any are the same
                 for rdict in insideRegions:
-                    # FIXME: Smarter way to do this than a full cut operation?
+                    # "Same" means region - f is empty, which needs region's bounding box
+                    # and area inside f's; test those first (0.01 mm slack, far above any
+                    # OCCT tolerance) so the boolean only runs for plausible matches.
+                    rBB = rdict["region"].BoundBox
+                    if (
+                        rBB.XMin < fBB.XMin - 0.01
+                        or rBB.XMax > fBB.XMax + 0.01
+                        or rBB.YMin < fBB.YMin - 0.01
+                        or rBB.YMax > fBB.YMax + 0.01
+                        or rdict["region"].Area > fArea + 0.01 * (rBB.XLength + rBB.YLength)
+                    ):
+                        continue
                     if not rdict["region"].cut(f).Wires:
                         rdict["depths"].append(depth)
                         addNew = False
