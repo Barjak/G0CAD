@@ -723,7 +723,7 @@ class ProcessSelectedFaces:
             if self.obj.HandleMultipleFeatures == "Collectively":
                 cont = True
                 Path.Log.debug("Attempting to get cross-section of collective faces.")
-                outFCS, ifL = self.findUnifiedRegions(FCS)
+                outFCS, ifL = self.findUnifiedRegions(FCS, wantInternal=not self.obj.InternalFeaturesCut)
                 if self.obj.InternalFeaturesCut and ifL:
                     ifL = []  # clear avoid shape list
 
@@ -791,7 +791,7 @@ class ProcessSelectedFaces:
                     fNum = fcIdx + 1
                     outerFace = False
 
-                    gUR, ifL = self.findUnifiedRegions(FCS)
+                    gUR, ifL = self.findUnifiedRegions(FCS, wantInternal=not self.obj.InternalFeaturesCut)
                     if len(gUR) > 0:
                         outerFace = gUR[0]
                     if self.obj.InternalFeaturesCut:
@@ -852,7 +852,7 @@ class ProcessSelectedFaces:
             cont = True
             isHole = False
 
-            outFCS, intFEAT = self.findUnifiedRegions(VDS)
+            outFCS, intFEAT = self.findUnifiedRegions(VDS, wantInternal=not self.obj.InternalFeaturesCut)
             if self.obj.InternalFeaturesCut:
                 intFEAT = []
 
@@ -988,9 +988,12 @@ class ProcessSelectedFaces:
 
         return offset
 
-    def findUnifiedRegions(self, shapeAndIndexTuples, useAreaImplementation=True):
+    def findUnifiedRegions(self, shapeAndIndexTuples, useAreaImplementation=True, wantInternal=True):
         """Wrapper around area and wire based region unification
-        implementations."""
+        implementations. With wantInternal=False only the outline is computed and
+        the internal-feature list is empty (callers that cut through internal
+        features discard it anyway; the boolean that produces it is by far the most
+        expensive step here)."""
         Path.Log.debug("findUnifiedRegions()")
         # Allow merging of faces within the LinearDeflection tolerance.
         tolerance = self.obj.LinearDeflection.Value
@@ -1007,6 +1010,8 @@ class ProcessSelectedFaces:
                 tolerance=tolerance,
                 plane=self.wpc,
             )
+            if not wantInternal:
+                return ([outlineShape], [])
             projectionShape = PathUtils.getOffsetArea(
                 shapes,
                 # Make the projection very slightly larger
