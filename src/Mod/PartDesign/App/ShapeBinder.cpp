@@ -29,6 +29,8 @@
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
+#include <TopExp.hxx>
+#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 
 
 #include <unordered_map>
@@ -920,8 +922,28 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
             }
         }
 
+        // Standalone vertices (e.g. sketch points) belong to no edge, so
+        // makeElementWires() below would silently discard them.  Remember them
+        // here and re-attach them to the result further down.  See FreeCAD
+        // issue #15671: a SubShapeBinder on a whole sketch dropped its points,
+        // while binding the vertices explicitly (which skips this branch,
+        // because the result then has no edges) kept them.
+        std::vector<Part::TopoShape> standaloneVertices;
         if (!fused && (MakeFace.getValue() || Offset.getValue() != 0.0)
             && !result.hasSubShape(TopAbs_FACE) && result.hasSubShape(TopAbs_EDGE)) {
+            TopTools_IndexedDataMapOfShapeListOfShape vertexToEdge;
+            TopExp::MapShapesAndAncestors(result.getShape(),
+                                          TopAbs_VERTEX,
+                                          TopAbs_EDGE,
+                                          vertexToEdge);
+            // Take the sub-TopoShapes rather than raw TopoDS_Shapes so that the
+            // element map (topological naming) of each vertex is preserved.
+            for (const auto& vertex : result.getSubTopoShapes(TopAbs_VERTEX)) {
+                const int idx = vertexToEdge.FindIndex(vertex.getShape());
+                if (idx > 0 && vertexToEdge.FindFromIndex(idx).IsEmpty()) {
+                    standaloneVertices.push_back(vertex);
+                }
+            }
             result = result.makeElementWires();
             if (MakeFace.getValue()) {
                 try {
@@ -959,6 +981,18 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
 
         if (Refine.getValue()) {
             result = result.makeElementRefine();
+        }
+        if (!standaloneVertices.empty()) {
+            // Put the points back alongside whatever wires/faces were built.
+            std::vector<Part::TopoShape> combined;
+            combined.reserve(standaloneVertices.size() + 1);
+            combined.push_back(result);
+            combined.insert(combined.end(),
+                            standaloneVertices.begin(),
+                            standaloneVertices.end());
+            Part::TopoShape merged;
+            merged.makeElementCompound(combined);
+            result = merged;
         }
         result.setPlacement(Placement.getValue());
         Shape.setValue(result);
