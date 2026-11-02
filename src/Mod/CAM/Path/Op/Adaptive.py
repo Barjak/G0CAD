@@ -1048,17 +1048,35 @@ def _workingEdgeHelperRoughing(op, obj, depths):
         Part.makeFace(TechDraw.findShapeOutline(s, 1, projdir)) for s in shps.Solids
     ]
 
+    # The projections of the stock and of the model above each depth are independent of
+    # each other, and Part's booleans and projections release the GIL, so compute them on a
+    # thread pool before the (sequential, order-dependent) region bookkeeping below. Every
+    # task works on its own copy of the input shapes: OCCT booleans may touch the tolerances
+    # of their inputs.
+    stockZMax = op.stock.Shape.BoundBox.ZMax
+    activeDepths = [d for d in depths if d < stockZMax]
+
+    def projectionsAt(depth):
+        z = depth - obj.ZStockToLeave.Value
+        return (
+            _getSolidProjection(op.stock.Shape.copy(), z),
+            _getSolidProjection(shps.copy(), z),
+        )
+
+    workers = max(1, min(len(activeDepths), int(os.environ.get("ADAPTIVE_WORKERS", os.cpu_count() or 1))))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        projections = dict(zip(activeDepths, pool.map(projectionsAt, activeDepths)))
+
     for depth in depths:
         # If we have no stock to machine, just skip all the rest of the math
-        if depth >= op.stock.Shape.BoundBox.ZMax:
+        if depth >= stockZMax:
             continue
 
         # NOTE: To "leave" stock along Z without actually checking any face
         # depths, we simply slice the model "lower" than our actual cut depth by
         # the Z stock to leave, which ensures we stay at least that far from the
         # actual faces
-        stockface = _getSolidProjection(op.stock.Shape, depth - obj.ZStockToLeave.Value)
-        aboveRefined = _getSolidProjection(shps, depth - obj.ZStockToLeave.Value)
+        stockface, aboveRefined = projections[depth]
 
         # Outside is based on the outer wire of the above_faces
         # Insides are based on the remaining "below" regions, masked by the

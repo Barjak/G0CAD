@@ -78,6 +78,7 @@
 #include <Base/Stream.h>
 #include <Base/Tools.h>
 #include <Base/Vector3D.h>
+#include <Base/Interpreter.h>
 #include <Base/VectorPy.h>
 
 #include <Mod/Part/App/TopoShapePy.h>
@@ -749,9 +750,13 @@ static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* arg
         std::vector<TopoShape> shapes;
         shapes.push_back(shape);
         getPyShapes(pcObj, shapes);
-        return Py::new_reference_to(
-            shape2pyshape(TopoShape().makeElementBoolean(op, shapes, 0, tol, elementMapPolicy))
-        );
+        TopoShape result;
+        {
+            // the boolean touches no Python object: let other Python threads run meanwhile
+            Base::PyGILStateRelease unlock;
+            result = TopoShape().makeElementBoolean(op, shapes, 0, tol, elementMapPolicy);
+        }
+        return Py::new_reference_to(shape2pyshape(result));
     }
     PY_CATCH_OCC
 }
@@ -768,9 +773,12 @@ static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* arg
         std::vector<TopoShape> shapes;
         shapes.push_back(shape);
         getPyShapes(pcObj, shapes);
-        return Py::new_reference_to(
-            shape2pyshape(TopoShape().makeElementBoolean(op, shapes, nullptr, tol))
-        );
+        TopoShape result;
+        {
+            Base::PyGILStateRelease unlock;
+            result = TopoShape().makeElementBoolean(op, shapes, nullptr, tol);
+        }
+        return Py::new_reference_to(shape2pyshape(result));
     }
     PY_CATCH_OCC
 }
@@ -1804,8 +1812,12 @@ PyObject* TopoShapePy::makeParallelProjection(PyObject* args) const
         const TopoDS_Shape& shape = this->getTopoShapePtr()->getShape();
         const TopoDS_Shape& wire = static_cast<TopoShapePy*>(pShape)->getTopoShapePtr()->getShape();
         Base::Vector3d vec = Py::Vector(pDir, false).toVector();
-        BRepProj_Projection proj(wire, shape, gp_Dir(vec.x, vec.y, vec.z));
-        TopoDS_Shape projected = proj.Shape();
+        TopoDS_Shape projected;
+        {
+            Base::PyGILStateRelease unlock;
+            BRepProj_Projection proj(wire, shape, gp_Dir(vec.x, vec.y, vec.z));
+            projected = proj.Shape();
+        }
         return new TopoShapePy(new TopoShape(projected));
     }
     catch (Standard_Failure& e) {
