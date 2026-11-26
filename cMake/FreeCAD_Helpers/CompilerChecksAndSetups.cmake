@@ -32,7 +32,9 @@ macro(CompilerChecksAndSetups)
 
     if (CMAKE_COMPILER_IS_GNUCXX AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13.3)
         message(FATAL_ERROR "FreeCAD 26.3 and later requires C++23.  G++ must be 13.3 or later, the used version is ${CMAKE_CXX_COMPILER_VERSION}")
-    elseif(CMAKE_COMPILER_IS_CLANGXX AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 18.0)
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17.0)
+        message(FATAL_ERROR "FreeCAD 26.3 and later requires C++23.  AppleClang must be 17.0 or later, the used version is ${CMAKE_CXX_COMPILER_VERSION}")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 18.0)
         message(FATAL_ERROR "FreeCAD 26.3 and later requires C++23.  Clang must be 18.0 or later, the used version is ${CMAKE_CXX_COMPILER_VERSION}")
     endif()
 
