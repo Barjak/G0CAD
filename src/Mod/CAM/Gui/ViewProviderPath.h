@@ -37,6 +37,7 @@ class SoDrawStyle;
 class SoMaterial;
 class SoBaseColor;
 class SoMaterialBinding;
+class SoPickStyle;
 class SoTransform;
 class SoSwitch;
 
@@ -95,6 +96,8 @@ public:
 private:
     /// Find the index of the first non-rapid move command
     long findFirstFeedMoveIndex(const Path::Toolpath& path) const;
+    /// Toggle Coin ray-picking based on Selectable, SelectionStyle, and segment count
+    void updatePickStyle();
 
 protected:
     Base::BoundBox3d _getBoundingBox(
@@ -116,6 +119,7 @@ protected:
     SoMaterial* pcLineColor;
     SoBaseColor* pcMarkerColor;
     SoMaterialBinding* pcMatBind;
+    SoPickStyle* pcPathPickStyle = nullptr;
     std::vector<int> colorindex;
     SoSwitch* pcMarkerSwitch;
     SoSwitch* pcArrowSwitch;

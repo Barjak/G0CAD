@@ -37,6 +37,7 @@
 #include <Inventor/nodes/SoDrawStyle.h>
 #include <Inventor/nodes/SoMaterial.h>
 #include <Inventor/nodes/SoMaterialBinding.h>
+#include <Inventor/nodes/SoPickStyle.h>
 #include <Inventor/nodes/SoPointSet.h>
 #include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoSwitch.h>
@@ -144,6 +145,12 @@ public:
 
 namespace
 {
+// Above this many displayed line segments, Coin's linear SoIndexedLineSet::rayPick()
+// makes mouseover preselection hang on dense 3D/adaptive toolpaths. Configurable via
+// User parameter:BaseApp/Preferences/Mod/CAM/MaxPickableSegments (0 = always unpickable,
+// < 0 = unlimited).
+constexpr long kDefaultMaxPickableSegments = 5000;
+
 // Forces flat shading while the toolpath line set is rendered. The line colors
 // are bound PER_VERTEX_INDEXED (see ViewProviderPath::onChanged for NormalColor)
 // and with flat shading every segment is drawn in the color of its last vertex,
@@ -243,6 +250,10 @@ ViewProviderPath::ViewProviderPath()
     pcMatBind->ref();
     pcMatBind->value = SoMaterialBinding::OVERALL;
 
+    pcPathPickStyle = new SoPickStyle();
+    pcPathPickStyle->ref();
+    pcPathPickStyle->style = SoPickStyle::SHAPE;
+
     pcMarkerColor = new SoBaseColor;
     pcMarkerColor->ref();
 
@@ -277,6 +288,7 @@ ViewProviderPath::ViewProviderPath()
     SelectionStyle.setEnums(SelectionStyleEnum);
     unsigned long sstyle = hGrp->GetInt("DefaultSelectionStyle", 0);
     SelectionStyle.setValue(sstyle);
+    updatePickStyle();
 
     PathSelectionObserver::init();
 }
@@ -291,6 +303,7 @@ ViewProviderPath::~ViewProviderPath()
     pcLines->unref();
     pcLineColor->unref();
     pcMatBind->unref();
+    pcPathPickStyle->unref();
     pcMarkerColor->unref();
     pcArrowSwitch->unref();
 }
@@ -320,10 +333,12 @@ void ViewProviderPath::attach(App::DocumentObject* pcObj)
     pcMarkerSwitch->addChild(markersep);
 
     SoSeparator* pcPathRoot = new SoSeparator();
+    pcPathRoot->addChild(pcPathPickStyle);
     pcPathRoot->addChild(pcMarkerSwitch);
     pcPathRoot->addChild(linesep);
     pcPathRoot->addChild(pcArrowSwitch);
 
+    updatePickStyle();
     addDisplayMaskMode(pcPathRoot, "Waypoints");
 }
 
@@ -491,7 +506,33 @@ void ViewProviderPath::onChanged(const App::Property* prop)
     }
     else {
         inherited::onChanged(prop);
-        if (prop == &SelectionStyle && SelectionStyle.getValue() == 2) {
+        if (prop == &SelectionStyle || prop == &Selectable) {
+            updatePickStyle();
+            if (prop == &SelectionStyle && SelectionStyle.getValue() == 2) {
+                hideSelection();
+            }
+        }
+    }
+}
+
+void ViewProviderPath::updatePickStyle()
+{
+    if (!pcPathPickStyle) {
+        return;
+    }
+    ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Mod/CAM"
+    );
+    const long maxPickable = hGrp->GetInt("MaxPickableSegments", kDefaultMaxPickableSegments);
+    const long displayedSegments
+        = (edgeStart >= 0 && coordEnd > coordStart) ? static_cast<long>(coordEnd - coordStart - 1)
+                                                    : 0;
+    const bool pickable = Selectable.getValue() && SelectionStyle.getValue() != 2
+        && (maxPickable < 0 || displayedSegments <= maxPickable);
+    const auto desired = pickable ? SoPickStyle::SHAPE : SoPickStyle::UNPICKABLE;
+    if (pcPathPickStyle->style.getValue() != desired) {
+        pcPathPickStyle->style = desired;
+        if (!pickable) {
             hideSelection();
         }
     }
@@ -820,6 +861,9 @@ void ViewProviderPath::updateVisual(bool rebuild)
     }
 
     if (edgeStart < 0) {
+        coordStart = -1;
+        coordEnd = -1;
+        updatePickStyle();
         return;
     }
 
@@ -857,6 +901,7 @@ void ViewProviderPath::updateVisual(bool rebuild)
     assert(i == count);
 
     NormalColor.touch();
+    updatePickStyle();
 }
 
 Base::BoundBox3d ViewProviderPath::_getBoundingBox(
