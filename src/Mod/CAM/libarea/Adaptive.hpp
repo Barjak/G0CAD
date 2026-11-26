@@ -23,6 +23,7 @@
  ***************************************************************************/
 
 #include "clipper2/clipper.h"
+#include <chrono>
 #include <vector>
 #include <list>
 #include <optional>
@@ -120,6 +121,9 @@ public:
     bool forceInsideOut = true;
     bool finishingProfile = true;
     double keepToolDownDistRatio = 3.0;  // keep tool down distance ratio
+    // Work budget of one tool-down link search: maximum number of grid cells the shortest
+    // path search may expand per attempt. Machine independent; 0 = unlimited.
+    long linkSearchBudget = 200000;
     OperationType opType = OperationType::otClearingInside;
 
     std::list<AdaptiveOutput> Execute(
@@ -150,6 +154,7 @@ private:
     bool stopProcessing = false;
     int current_region = 0;
     clock_t lastProgressTime = 0;
+    std::chrono::steady_clock::time_point lastProgressWall {};
 
     std::function<bool(TPaths)>* progressCallback = NULL;
 
@@ -195,6 +200,24 @@ private:
         const Clipper2Lib::Path64& path,
         ClearedArea& clearedArea,
         double safetyDistanceScaled = 0
+    );
+    bool ProbeClear(
+        const Clipper2Lib::Path64& path,
+        ClearedArea& clearedArea,
+        double safetyDistanceScaled = 0
+    );
+    bool ResolveLinkPathGrid(
+        const Clipper2Lib::Point64& startPoint,
+        const Clipper2Lib::Point64& endPoint,
+        ClearedArea& clearedArea,
+        Clipper2Lib::Path64& output
+    );
+    bool ResolveLinkPathScan(
+        const Clipper2Lib::Point64& startPoint,
+        const Clipper2Lib::Point64& endPoint,
+        ClearedArea& clearedArea,
+        Clipper2Lib::Path64& output,
+        long workBudget
     );
     bool IsAllowedToCutTrough(
         const Clipper2Lib::Point64& p1,

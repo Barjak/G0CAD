@@ -25,6 +25,9 @@
 // From Boost 1.75 on the geometry component requires C++14
 #define BOOST_GEOMETRY_DISABLE_DEPRECATED_03_WARNING
 
+#include <cstdlib>
+#include <ctime>
+#include <iostream>
 #include <limits>
 #include <optional>
 
@@ -814,17 +817,41 @@ std::shared_ptr<Area> Area::getClearedArea(
 
     CAreaConfig conf(params);
 
+    const bool trace = std::getenv("ADAPTIVE_TRACE") != nullptr;
+    auto tnow = []() { return double(clock()) / CLOCKS_PER_SEC; };
+    double t0 = tnow();
     ClearedAreaSegmentVisitor visitor(zmax, diameter / 2 + buffer, bbox);
     PathSegmentWalker walker(*path);
     walker.walk(visitor, Base::Vector3d(0, 0, zmax + 1));
+    if (trace) {
+        std::cerr << "[atrace getClearedArea] walk: " << (tnow() - t0)
+                  << "s, commands=" << path->getSize() << std::endl;
+    }
 
     std::shared_ptr<Area> clearedArea = make_shared<Area>(&params);
     clearedArea->myTrsf = {};
+    t0 = tnow();
     const CArea ca = visitor.getClearedArea();
+    if (trace) {
+        size_t nv = 0;
+        for (const auto& c : ca.m_curves) {
+            nv += c.m_vertices.size();
+        }
+        std::cerr << "[atrace getClearedArea] Thicken+Union: " << (tnow() - t0)
+                  << "s -> curves=" << ca.m_curves.size() << " vertices=" << nv << std::endl;
+    }
     if (ca.m_curves.size() > 0) {
+        t0 = tnow();
         TopoDS_Shape clearedAreaShape = Area::toShape(ca, false);
+        if (trace) {
+            std::cerr << "[atrace getClearedArea] toShape: " << (tnow() - t0) << "s" << std::endl;
+        }
+        t0 = tnow();
         clearedArea->add(clearedAreaShape, OperationCompound);
         clearedArea->build();
+        if (trace) {
+            std::cerr << "[atrace getClearedArea] add+build: " << (tnow() - t0) << "s" << std::endl;
+        }
     }
     else {
         clearedArea->myArea = std::make_unique<CArea>();

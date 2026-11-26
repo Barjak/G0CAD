@@ -37,9 +37,12 @@ import Path.Op.Base as PathOp
 import Path.Op.Util as PathOpUtil
 import PathScripts.PathUtils as PathUtils
 import FreeCAD
+import os
 import time
 import json
 import math
+import queue
+import concurrent.futures
 import area
 import Constants
 from FreeCAD import BoundBox
@@ -209,6 +212,106 @@ def _applyFeedRate(commands, feedRate):
         start = end
 
 
+# Lifts below this are not worth an apex block: the link stays on the floor and is
+# emitted as a single cut-through feed move (the same thing libarea itself does for
+# very short links it classifies as cutting moves).
+_ADAPTIVE_MIN_RAMP_LIFT = 0.01  # mm
+
+
+def _rampedLinkCommands(
+    points, startXY, floorZ, lift, rampTan, horizFeed, vertFeed, noEngagementFeed=None
+):
+    """_rampedLinkCommands(points, startXY, floorZ, lift, rampTan, horizFeed, vertFeed, noEngagementFeed=None)
+    Build the commands for a LinkClear link as a shallow trapezoidal (or, on short
+    links, triangular) Z profile over the link's arc length instead of the legacy
+    step (vertical up / horizontal / vertical down), which has two 90 degree
+    corners that force a controller under G64 path blending to nearly stop.
+
+    The XY polyline is the link path computed by libarea (unchanged); only Z is
+    shaped: ramp up from the floor at the given max ramp angle until ``lift`` is
+    reached, stay flat, ramp down at the same angle so the tool arrives exactly
+    at the floor at the last link point.  On links too short for the full lift
+    at that angle the apex is lowered instead of steepening the ramps, so the
+    largest direction change anywhere in the profile is 2 * ramp angle.  The
+    ascent and flat are rapids; the descent is a feed move (at most horizFeed,
+    capped so the vertical component never exceeds vertFeed).
+
+    Returns (commands, endXY, endZ, stayedDown)."""
+    poly = [startXY]
+    arc = [0.0]
+    for pt in points:
+        x, y = float(pt[0]), float(pt[1])
+        d = math.hypot(x - poly[-1][0], y - poly[-1][1])
+        if d <= 1e-9:
+            continue
+        poly.append((x, y))
+        arc.append(arc[-1] + d)
+    total = arc[-1]
+    if total <= 1e-9:
+        return [], startXY, floorZ, True
+
+    rampLen = lift / rampTan
+    if total >= 2.0 * rampLen:
+        apex = lift
+        upEnd = rampLen
+        downStart = total - rampLen
+    else:
+        # short link: keep the ramp angle, lower the apex (triangle profile)
+        apex = 0.5 * total * rampTan
+        upEnd = downStart = 0.5 * total
+
+    if apex < _ADAPTIVE_MIN_RAMP_LIFT:
+        cmds = [
+            Path.Command("G1", {"X": x, "Y": y, "F": horizFeed}) for (x, y) in poly[1:]
+        ]
+        return cmds, poly[-1], floorZ, True
+
+    def zAt(s):
+        if s <= upEnd:
+            return floorZ + apex * (s / upEnd)
+        if s >= downStart:
+            return floorZ + apex * ((total - s) / (total - downStart))
+        return floorZ + apex
+
+    # descent feed: horizFeed, but never a vertical component above vertFeed
+    sinRamp = apex / math.hypot(total - downStart, apex)
+    descentFeed = horizFeed
+    if sinRamp > 0 and vertFeed > 0:
+        descentFeed = min(horizFeed, vertFeed / sinRamp)
+
+    # sample positions: every original link point plus the two profile knees
+    samples = list(zip(arc[1:], poly[1:]))
+    for knee in (upEnd, downStart):
+        if 1e-6 < knee < total - 1e-6 and all(abs(knee - s) > 1e-6 for s, _ in samples):
+            i = 1
+            while arc[i] < knee:
+                i += 1
+            (x0, y0), (x1, y1) = poly[i - 1], poly[i]
+            t = (knee - arc[i - 1]) / (arc[i] - arc[i - 1])
+            samples.append((knee, (x0 + t * (x1 - x0), y0 + t * (y1 - y0))))
+    samples.sort(key=lambda e: e[0])
+
+    cmds = []
+    lastZ = floorZ
+    for s, (x, y) in samples:
+        z = zAt(s)
+        if s > downStart + 1e-9:
+            params = {"X": x, "Y": y, "Z": z, "F": descentFeed}
+            cmds.append(Path.Command("G1", params))
+        else:
+            params = {"X": x, "Y": y}
+            if abs(z - lastZ) > 1e-9:
+                params["Z"] = z
+            cmd = Path.Command("G0", params)
+            if noEngagementFeed:
+                cmd.Annotations = {
+                    Constants.ANNOT_NO_ENGAGEMENT_FEED: str(noEngagementFeed)
+                }
+            cmds.append(cmd)
+        lastZ = z
+    return cmds, poly[-1], floorZ, False
+
+
 def GenerateGCode(op, obj, adaptiveResults):
 
     # minLiftDistance = op.tool.Diameter
@@ -231,6 +334,11 @@ def GenerateGCode(op, obj, adaptiveResults):
         obj.HelixConeAngle = 0
 
     stepUp = max(obj.LiftDistance.Value, 0)
+
+    # Max ramp angle for LinkClear links (0 = legacy vertical lift). The lift is
+    # ramped up/down over the link path so no 90 degree corner is generated.
+    rampAngle = obj.LiftRampAngle.Value if hasattr(obj, "LiftRampAngle") else 0.0
+    rampTan = math.tan(math.radians(rampAngle)) if 0.0 < rampAngle < 90.0 else 0.0
 
     # TODO: finishStep is of limited utility with how regions are now broken
     # up based on the model geometry- the "finish" step gets applied to each
@@ -344,9 +452,37 @@ def GenerateGCode(op, obj, adaptiveResults):
             z = obj.ClearanceHeight.Value
             op.commandlist.append(Path.Command("(Adaptive - depth: %f)" % passEndDepth))
 
+            # XY position of the last emitted move; needed as the start of a ramped
+            # link. None until the first adaptive path has been emitted.
+            lxy = None
+            # set after a ramped link that ends exactly at the next cut start, so
+            # the zero-length move to that same point can be dropped
+            skipZeroLengthCut = False
+
             # add adaptive paths
             for pth in region["AdaptivePaths"]:
                 motionType = pth[0]  # [0] contains motion type
+
+                if (
+                    motionType == area.AdaptiveMotionType.LinkClear
+                    and rampTan > 0.0
+                    and stepUp > 0.0
+                    and lxy is not None
+                    and lz == passEndDepth
+                ):
+                    cmds, lxy, lz, _ = _rampedLinkCommands(
+                        pth[1],
+                        lxy,
+                        passEndDepth,
+                        stepUp,
+                        rampTan,
+                        op.horizFeed,
+                        op.vertFeed,
+                        getattr(op, "noEngagementFeed", None),
+                    )
+                    op.commandlist.extend(cmds)
+                    skipZeroLengthCut = True
+                    continue
 
                 for pt in pth[1]:  # [1] contains list of points
                     x = pt[0]
@@ -357,8 +493,14 @@ def GenerateGCode(op, obj, adaptiveResults):
                         if z != lz:
                             op.commandlist.append(Path.Command("G1", {"Z": z, "F": op.vertFeed}))
 
-                        parameters = {"X": x, "Y": y, "F": op.horizFeed}
-                        op.commandlist.append(Path.Command("G1", parameters))
+                        if not (
+                            skipZeroLengthCut
+                            and lxy is not None
+                            and abs(x - lxy[0]) <= 1e-9
+                            and abs(y - lxy[1]) <= 1e-9
+                        ):
+                            parameters = {"X": x, "Y": y, "F": op.horizFeed}
+                            op.commandlist.append(Path.Command("G1", parameters))
 
                     elif motionType == area.AdaptiveMotionType.LinkClear:
                         z = passEndDepth + stepUp
@@ -380,6 +522,8 @@ def GenerateGCode(op, obj, adaptiveResults):
                         op.commandlist.append(Path.Command("G0", {"X": x, "Y": y}))
 
                     lz = z
+                    lxy = (x, y)
+                    skipZeroLengthCut = False
 
             # return to safe height in this Z pass
             z = obj.ClearanceHeight.Value
@@ -462,8 +606,16 @@ def Execute(op, obj):
         keepToolDownRatio = 3.0
         if hasattr(obj, "KeepToolDownRatio"):
             keepToolDownRatio = float(obj.KeepToolDownRatio)
+        linkSearchBudget = int(getattr(obj, "LinkSearchBudget", 200000))
 
+        _t = time.time()
         clearedArea = get_cleared_area(op, obj, pathArray, obj.FinalDepth.Value)
+        if os.environ.get("ADAPTIVE_TRACE"):
+            print(
+                "[atrace py] get_cleared_area: %.1f s, %d polygons"
+                % (time.time() - _t, len(clearedArea)),
+                flush=True,
+            )
 
         # put here all properties that influence calculation of adaptive base paths,
 
@@ -481,6 +633,7 @@ def Execute(op, obj):
             "forceInsideOut": obj.ForceInsideOut,
             "finishingProfile": obj.FinishingProfile,
             "keepToolDownRatio": keepToolDownRatio,
+            "linkSearchBudget": linkSearchBudget,
             "stockToLeave": float(obj.StockToLeave),
             "modelAwareExperiment": obj.ModelAwareExperiment,
             "adaptiveGeneratorVersion": ADAPTIVE_GENERATOR_VERSION,
@@ -498,7 +651,12 @@ def Execute(op, obj):
 
         # progress callback fn, if return true it will stop processing
         def progressFn(tpaths):
-            renderProgressCallback(tpaths)
+            try:
+                renderProgressCallback(tpaths)
+            except Exception:
+                import traceback
+
+                print("[adaptive progress] " + traceback.format_exc(), flush=True)
             return stopRequested(obj)
 
         start = time.time()
@@ -510,6 +668,7 @@ def Execute(op, obj):
             a2d.helixRampTargetDiameter = helixDiameter
             a2d.helixRampMinDiameter = helixMinDiameter
             a2d.keepToolDownDistRatio = keepToolDownRatio
+            a2d.linkSearchBudget = linkSearchBudget
             a2d.stockToLeave = float(obj.StockToLeave)
             a2d.tolerance = float(obj.Tolerance)
             a2d.forceInsideOut = obj.ForceInsideOut
@@ -518,6 +677,11 @@ def Execute(op, obj):
 
             # EXECUTE
             results = a2d.Execute(stockPath2d, path2d, clearedArea, progressFn)
+            if os.environ.get("ADAPTIVE_TRACE"):
+                print(
+                    "[atrace py] a2d.Execute returned after %.1f s" % (time.time() - start),
+                    flush=True,
+                )
             if _debug_results_callback is not None:
                 _debug_results_callback(results)
 
@@ -535,7 +699,14 @@ def Execute(op, obj):
                     )
 
         # GENERATE
+        _t = time.time()
         GenerateGCode(op, obj, adaptiveResults)
+        if os.environ.get("ADAPTIVE_TRACE"):
+            print(
+                "[atrace py] GenerateGCode: %.1f s, %d commands"
+                % (time.time() - _t, len(op.commandlist)),
+                flush=True,
+            )
 
         if not obj.StopProcessing:
             Path.Log.info("*** Done. Elapsed time: %f sec\n\n" % (time.time() - start))
@@ -680,6 +851,7 @@ def ExecuteModelAware(op, obj):
         keepToolDownRatio = 3.0
         if hasattr(obj, "KeepToolDownRatio"):
             keepToolDownRatio = obj.KeepToolDownRatio.Value
+        linkSearchBudget = int(getattr(obj, "LinkSearchBudget", 200000))
 
         # These fields are used to determine if toolpaths should be recalculated
         outsideInputStateObject = {
@@ -699,6 +871,7 @@ def ExecuteModelAware(op, obj):
             "forceInsideOut": obj.ForceInsideOut,
             "finishingProfile": obj.FinishingProfile,
             "keepToolDownRatio": keepToolDownRatio,
+            "linkSearchBudget": linkSearchBudget,
             "stockToLeave": obj.StockToLeave.Value,
             "zStockToLeave": obj.ZStockToLeave.Value,
             "orderCutsByRegion": obj.OrderCutsByRegion,
@@ -722,6 +895,7 @@ def ExecuteModelAware(op, obj):
             "forceInsideOut": obj.ForceInsideOut,
             "finishingProfile": obj.FinishingProfile,
             "keepToolDownRatio": keepToolDownRatio,
+            "linkSearchBudget": linkSearchBudget,
             "stockToLeave": obj.StockToLeave.Value,
             "zStockToLeave": obj.ZStockToLeave.Value,
             "orderCutsByRegion": obj.OrderCutsByRegion,
@@ -747,7 +921,12 @@ def ExecuteModelAware(op, obj):
 
         # progress callback fn, if return true it will stop processing
         def progressFn(tpaths):
-            renderProgressCallback(tpaths)
+            try:
+                renderProgressCallback(tpaths)
+            except Exception:
+                import traceback
+
+                print("[adaptive progress] " + traceback.format_exc(), flush=True)
             return stopRequested(obj)
 
         start = time.time()
@@ -757,14 +936,11 @@ def ExecuteModelAware(op, obj):
             # stepping down depths like this. If we don't, it will keep history
             # from the last region we did.
 
-            # TODO: QThread/QRunnable trigger Python's global interpreter lock
-            # (GIL). To calculate toolpaths in parallel, making a C++ shim that
-            # takes in the array of regions/stock paths and parallelizes in
-            # C++-land is probably the way to do it.
-
             # Create a toolpath for each region to avoid re-calculating for
-            # identical stepdowns
-            for rdict in regionOps:
+            # identical stepdowns. Regions are independent, and area.Execute
+            # releases the GIL, so they run concurrently on a thread pool; the
+            # progress paths are rendered from this (main) thread.
+            def regionToolpaths(rdict):
                 path2d = rdict["path2d"]
                 clearedArea = rdict["clearedArea"]
                 opType = rdict["opType"]
@@ -775,6 +951,7 @@ def ExecuteModelAware(op, obj):
                 a2d.helixRampTargetDiameter = helixDiameter
                 a2d.helixRampMinDiameter = helixMinDiameter
                 a2d.keepToolDownDistRatio = keepToolDownRatio
+                a2d.linkSearchBudget = linkSearchBudget
                 # NOTE: Z stock is handled in our stepdowns
                 a2d.stockToLeave = obj.StockToLeave.Value
                 a2d.tolerance = obj.Tolerance
@@ -782,10 +959,72 @@ def ExecuteModelAware(op, obj):
                 a2d.finishingProfile = obj.FinishingProfile
                 a2d.opType = opType
 
-                rdict["toolpaths"] = a2d.Execute(
-                    stockPaths[rdict["startdepth"]], path2d, clearedArea, progressFn
+                _t0 = time.time()
+                result = a2d.Execute(
+                    stockPaths[rdict["startdepth"]], path2d, clearedArea, workerProgressFn
                 )
-                if _debug_results_callback is not None:
+                if os.environ.get("ADAPTIVE_TRACE"):
+                    print(
+                        "[atrace py] region id=%s depth=%.2f edges=%d: %.1f s, %d outputs"
+                        % (
+                            rdict["id"],
+                            rdict["startdepth"],
+                            sum(len(p) for p in path2d),
+                            time.time() - _t0,
+                            len(result),
+                        ),
+                        flush=True,
+                    )
+                return result
+
+            progressQueue = queue.Queue()
+
+            def workerProgressFn(tpaths):
+                progressQueue.put(tpaths)
+                return obj.StopProcessing
+
+            workers = max(
+                1, min(len(regionOps), int(os.environ.get("ADAPTIVE_WORKERS", os.cpu_count() or 1)))
+            )
+            # largest regions first so the pool tail is short
+            order = sorted(range(len(regionOps)), key=lambda i: -len(regionOps[i]["path2d"]))
+
+            # Render queued progress at most a few times per second: the GUI redraw holds the
+            # GIL, which the workers need for every progress callback, so a main thread that
+            # renders continuously would stall all regions.
+            def drainProgress(force=False):
+                nonlocal lastRender
+                pieces = []
+                try:
+                    while True:
+                        pieces.extend(progressQueue.get_nowait())
+                except queue.Empty:
+                    pass
+                if pieces and (force or time.time() - lastRender > 0.25):
+                    progressFn(pieces)
+                    lastRender = time.time()
+                elif pieces:
+                    pendingPieces.extend(pieces)
+                    return
+                if pendingPieces and (force or time.time() - lastRender > 0.25):
+                    progressFn(pendingPieces)
+                    del pendingPieces[:]
+                    lastRender = time.time()
+
+            lastRender = 0.0
+            pendingPieces = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(regionToolpaths, regionOps[i]): i for i in order}
+                pending = set(futures)
+                while pending:
+                    done, pending = concurrent.futures.wait(pending, timeout=0.1)
+                    drainProgress()
+                    for f in done:
+                        regionOps[futures[f]]["toolpaths"] = f.result()
+                drainProgress(force=True)
+
+            if _debug_results_callback is not None:
+                for rdict in regionOps:
                     _debug_results_callback(rdict["toolpaths"])
 
             # Sort regions to cut by either depth or area.
@@ -854,7 +1093,14 @@ def ExecuteModelAware(op, obj):
                     )
 
         # GENERATE
+        _t = time.time()
         GenerateGCode(op, obj, adaptiveResults)
+        if os.environ.get("ADAPTIVE_TRACE"):
+            print(
+                "[atrace py] GenerateGCode: %.1f s, %d commands"
+                % (time.time() - _t, len(op.commandlist)),
+                flush=True,
+            )
 
         if not obj.StopProcessing:
             Path.Log.info("*** Done. Elapsed time: %f sec\n\n" % (time.time() - start))
@@ -1701,12 +1947,41 @@ class PathAdaptive(PathOp.ObjectOp):
             ),
         )
         obj.addProperty(
+            "App::PropertyAngle",
+            "LiftRampAngle",
+            "Adaptive",
+            QT_TRANSLATE_NOOP(
+                "App::Property",
+                "Maximum ramp angle (degrees) for the lift of keep-tool-down link moves.\n\n"
+                "The lift is ramped up and down along the link path at this angle instead of a "
+                "vertical step, so the toolpath has no 90 degree corners for the controller's "
+                "path blending to stop at. Links too short to reach the full lift distance at "
+                "this angle lift less (the ramp angle is never exceeded). 0 restores the "
+                "vertical lift.",
+            ),
+        )
+        obj.addProperty(
             "App::PropertyDistance",
             "KeepToolDownRatio",
             "Adaptive",
             QT_TRANSLATE_NOOP(
                 "App::Property",
                 "Max length of keep tool down path compared to direct distance between points",
+            ),
+        )
+        obj.addProperty(
+            "App::PropertyInteger",
+            "LinkSearchBudget",
+            "Adaptive",
+            QT_TRANSLATE_NOOP(
+                "App::Property",
+                "Work budget of the shortest-path search for a keep-tool-down link between two "
+                "cuts: the maximum number of grid cells the search may expand (per attempt; a "
+                "fine-grid attempt near the two points is followed by a coarse-grid attempt over "
+                "the whole reach allowed by KeepToolDownRatio). A search that exhausts the budget "
+                "gives up and the link is made as a retract move. Being a work budget rather than "
+                "a CPU-time limit, the result does not depend on the machine the job is generated "
+                "on. 0 = unlimited (the search is then bounded only by the geometry).",
             ),
         )
         obj.addProperty(
@@ -1887,7 +2162,8 @@ class PathAdaptive(PathOp.ObjectOp):
         obj.OperationType = "Clearing"
         obj.Tolerance = 0.1
         obj.StepOverPercent = 20
-        obj.LiftDistance = 0
+        obj.LiftDistance = 0.1
+        obj.LiftRampAngle = 5.0
         # obj.ProcessHoles = True
         obj.ForceInsideOut = False
         obj.FinishingProfile = True
@@ -1902,6 +2178,7 @@ class PathAdaptive(PathOp.ObjectOp):
         obj.StockToLeave = 0
         obj.ZStockToLeave = 0
         obj.KeepToolDownRatio = 3.0
+        obj.LinkSearchBudget = 200000
         obj.UseOutline = False
         obj.UseRestMachining = False
         obj.OrderCutsByRegion = False
@@ -1939,6 +2216,24 @@ class PathAdaptive(PathOp.ObjectOp):
     def opOnDocumentRestored(self, obj):
         # Operations saved without a version retain their legacy entry feed.
         _initHelixFeedProperties(obj, legacy=True)
+        if not hasattr(obj, "LinkSearchBudget"):
+            obj.addProperty(
+                "App::PropertyInteger",
+                "LinkSearchBudget",
+                "Adaptive",
+                "Work budget of the keep-tool-down link search (max grid cells expanded per attempt; 0 = unlimited).",
+            )
+            obj.LinkSearchBudget = 200000
+
+        if not hasattr(obj, "LiftRampAngle"):
+            obj.addProperty(
+                "App::PropertyAngle",
+                "LiftRampAngle",
+                "Adaptive",
+                "Maximum ramp angle (degrees) for the lift of keep-tool-down link moves; 0 = vertical lift.",
+            )
+            obj.LiftRampAngle = 5.0
+
         if not hasattr(obj, "HelixConeAngle"):
             obj.addProperty(
                 "App::PropertyAngle",
@@ -2090,7 +2385,9 @@ def SetupProperties():
         "Tolerance",
         "StepOverPercent",
         "LiftDistance",
+        "LiftRampAngle",
         "KeepToolDownRatio",
+        "LinkSearchBudget",
         "StockToLeave",
         "ZStockToLeave",
         "ForceInsideOut",

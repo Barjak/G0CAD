@@ -365,7 +365,21 @@ void init_pyarea(py::module& m)
 
     py::class_<Adaptive2d>(m, "Adaptive2d")
         .def(py::init<>())
-        .def("Execute", &Adaptive2d::Execute)
+        // Execute runs without the GIL so that independent regions can be computed on
+        // Python threads concurrently; the progress callback re-acquires it.
+        .def("Execute",
+             [](Adaptive2d& self,
+                const DPaths& stockPaths,
+                const DPaths& paths,
+                const DPaths& clearedPaths,
+                py::object progressCallbackFn) {
+                 std::function<bool(TPaths)> cb = [progressCallbackFn](TPaths tpaths) {
+                     py::gil_scoped_acquire acquire;
+                     return progressCallbackFn(tpaths).cast<bool>();
+                 };
+                 py::gil_scoped_release release;
+                 return self.Execute(stockPaths, paths, clearedPaths, cb);
+             })
         .def_readwrite("stepOverFactor", &Adaptive2d::stepOverFactor)
         .def_readwrite("toolDiameter", &Adaptive2d::toolDiameter)
         .def_readwrite("stockToLeave", &Adaptive2d::stockToLeave)
@@ -375,6 +389,7 @@ void init_pyarea(py::module& m)
         .def_readwrite("finishingProfile", &Adaptive2d::finishingProfile)
         .def_readwrite("tolerance", &Adaptive2d::tolerance)
         .def_readwrite("keepToolDownDistRatio", &Adaptive2d::keepToolDownDistRatio)
+        .def_readwrite("linkSearchBudget", &Adaptive2d::linkSearchBudget)
         .def_readwrite("opType", &Adaptive2d::opType);
 }
 

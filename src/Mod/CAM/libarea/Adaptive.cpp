@@ -30,11 +30,260 @@
 #include <cstring>
 #include <ctime>
 #include <climits>
+#include <cstdlib>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <iomanip>
 #include <map>
+#include <memory>
 #include <numbers>
+#include <queue>
 #include <set>
+#include <sstream>
 #include <string>
+
+// ---- lightweight tracing, enabled with ADAPTIVE_TRACE=1 in the environment ----
+namespace adaptive_trace
+{
+inline bool enabled()
+{
+    static int e = -1;
+    if (e < 0) {
+        const char* v = std::getenv("ADAPTIVE_TRACE");
+        e = (v && *v && *v != '0') ? 1 : 0;
+    }
+    return e == 1;
+}
+inline double cpu()
+{
+    return double(clock()) / CLOCKS_PER_SEC;
+}
+// ADAPTIVE_NO_WINDOW=1 disables the windowed cleared-area queries (reference behaviour for A/B tests)
+inline bool useWindow()
+{
+    static int e = -1;
+    if (e < 0) {
+        const char* v = std::getenv("ADAPTIVE_NO_WINDOW");
+        e = (v && *v && *v != '0') ? 0 : 1;
+    }
+    return e == 1;
+}
+// ADAPTIVE_DETERMINISTIC=1 disables the CPU-time limit in ResolveLinkPath so that two runs
+// follow exactly the same logic regardless of machine speed (used to prove output equality)
+inline bool deterministic()
+{
+    static int e = -1;
+    if (e < 0) {
+        const char* v = std::getenv("ADAPTIVE_DETERMINISTIC");
+        e = (v && *v && *v != '0') ? 1 : 0;
+    }
+    return e == 1;
+}
+inline void addAtomic(std::atomic<double>& target, double delta)
+{
+    double cur = target.load(std::memory_order_relaxed);
+    while (!target.compare_exchange_weak(cur, cur + delta, std::memory_order_relaxed)) {
+    }
+}
+inline std::atomic<long> windowRecomputes {0};  // regions run concurrently
+inline std::atomic<double> windowTime {0};
+inline std::atomic<long> fastProbes {0};
+inline std::atomic<long> erosions {0};
+inline std::atomic<double> erosionTime {0};
+// ADAPTIVE_EXACT_PROBES=1: link-search probes use the full Clipper boolean (reference)
+inline bool exactProbes()
+{
+    static int e = -1;
+    if (e < 0) {
+        const char* v = std::getenv("ADAPTIVE_EXACT_PROBES");
+        e = (v && *v && *v != '0') ? 1 : 0;
+    }
+    return e == 1;
+}
+// Debug override of the link-search work budget: ADAPTIVE_PROBE_BUDGET=N (N >= 0). The
+// regular interface is the Adaptive2d::linkSearchBudget member, set from the operation's
+// LinkSearchBudget property. Returns -1 when the variable is not set.
+inline long probeBudgetOverride()
+{
+    static long b = -2;
+    if (b == -2) {
+        const char* v = std::getenv("ADAPTIVE_PROBE_BUDGET");
+        b = v ? std::max(0L, atol(v)) : -1;
+    }
+    return b;
+}
+
+//! Engagement statistics: the accepted cut area per unit step, as a fraction of the
+//! operation's optimalCutAreaPD.
+struct EngageStats
+{
+    long long n = 0;
+    double sum = 0, sumsq = 0, mn = 1e300, mx = 0;
+    void add(double f)
+    {
+        ++n;
+        sum += f;
+        sumsq += f * f;
+        mn = std::min(mn, f);
+        mx = std::max(mx, f);
+    }
+    void reset()
+    {
+        *this = EngageStats();
+    }
+};
+
+//! ADAPTIVE_DUMP_CLEARED=<path>: append each region's final cleared polygon, so two runs
+//! can be compared by symmetric-difference area offline.
+inline const char* dumpClearedPath()
+{
+    static const char* v = std::getenv("ADAPTIVE_DUMP_CLEARED");
+    return (v && *v) ? v : nullptr;
+}
+
+// ADAPTIVE_ENGAGE=global restores the whole-polygon engage search (reference behaviour);
+// the default "local" windows the two cleared-area offsets to a box around the previous
+// position and grows it until the answer is provably the same as the global one.
+inline bool localEngage()
+{
+    static int e = -1;
+    if (e < 0) {
+        const char* v = std::getenv("ADAPTIVE_ENGAGE");
+        e = (v && std::strcmp(v, "global") == 0) ? 0 : 1;
+    }
+    return e == 1;
+}
+
+// ADAPTIVE_ENGAGE_R0=<n> / ADAPTIVE_ENGAGE_RMAX=<n>: smallest and largest half-extent of
+// the engage search box, in tool radii.
+// ADAPTIVE_ENGAGE_ADAPT=0 freezes the box at R0 (reference for A/B).
+inline long engageR0()
+{
+    static long n = -1;
+    if (n < 0) {
+        const char* v = std::getenv("ADAPTIVE_ENGAGE_R0");
+        n = v ? std::max(1L, atol(v)) : 16;
+    }
+    return n;
+}
+inline long engageRMax()
+{
+    static long n = -1;
+    if (n < 0) {
+        const char* v = std::getenv("ADAPTIVE_ENGAGE_RMAX");
+        n = v ? std::max(1L, atol(v)) : 128;
+    }
+    return std::max(n, engageR0());
+}
+inline bool engageAdapt()
+{
+    static int e = -1;
+    if (e < 0) {
+        const char* v = std::getenv("ADAPTIVE_ENGAGE_ADAPT");
+        e = (v && *v == '0') ? 0 : 1;
+    }
+    return e == 1;
+}
+
+inline std::atomic<long> egCalls {0};
+inline std::atomic<long> egLevels {0};
+inline std::atomic<long> egGlobal {0};
+inline std::atomic<long> egLevelHist[16];
+inline std::atomic<double> egOffsetTime {0};
+inline std::atomic<double> egClipTime {0};
+inline std::atomic<double> egWalkTime {0};
+inline std::atomic<double> egLinkTime {0};
+inline std::atomic<long> egOffsetVerts {0};
+inline std::atomic<long> egCandidates {0};
+inline std::atomic<long> egCostHist[16];
+inline std::atomic<long> egForcedGlobal {0};
+inline std::atomic<long> egBoundClips {0};
+inline std::atomic<double> egRadiusRadii {0};
+inline std::atomic<long> egEscNone {0};
+inline std::atomic<long> egEscCost {0};
+inline std::atomic<long> egAllZero {0};
+inline std::atomic<long> egAllZeroHit {0};
+inline std::atomic<double> egAllZeroTime {0};
+
+inline std::string egSummary()
+{
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(2) << "egCalls=" << egCalls.load()
+      << " egLevels=" << egLevels.load() << " egGlobal=" << egGlobal.load() << " egLevelHist=";
+    int last = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (egLevelHist[i].load()) {
+            last = i;
+        }
+    }
+    for (int i = 0; i <= last; ++i) {
+        o << (i ? "," : "") << egLevelHist[i].load();
+    }
+    o << " egOffsetTime=" << egOffsetTime.load() << "s egClipTime=" << egClipTime.load()
+      << "s egWalkTime=" << egWalkTime.load() << "s egLinkTime=" << egLinkTime.load()
+      << "s egOffsetVerts=" << egOffsetVerts.load() << " egCandidates=" << egCandidates.load()
+      << " egCostHist=";
+    {
+        int lastc = 0;
+        for (int i = 0; i < 16; ++i) {
+            if (egCostHist[i].load()) {
+                lastc = i;
+            }
+        }
+        for (int i = 0; i <= lastc; ++i) {
+            o << (i ? "," : "") << egCostHist[i].load();
+        }
+    }
+    o << " egR=" << egRadiusRadii.load() << " egBoundClips=" << egBoundClips.load()
+      << " egForcedGlobal=" << egForcedGlobal.load() << " egEsc=" << egEscNone.load() << "/"
+      << egEscCost.load() << " egAllZero=" << egAllZero.load() << "/" << egAllZeroHit.load()
+      << " egAllZeroTime=" << egAllZeroTime.load() << "s";
+    return o.str();
+}
+
+inline std::atomic<long> workUnits {0};
+inline std::atomic<long> isClearCalls {0};
+inline std::atomic<double> isClearTime {0};
+inline std::atomic<long> scanIters {0};
+inline std::atomic<long> resolveCalls {0};
+inline std::atomic<double> resolveTime {0};
+inline std::atomic<double> resolveT0 {0};
+inline std::atomic<double> lastHeartbeat {0};
+
+template<class P>
+inline size_t verts(const P& paths)
+{
+    size_t n = 0;
+    for (const auto& p : paths) {
+        n += p.size();
+    }
+    return n;
+}
+template<class P>
+inline double perim(const P& paths)
+{
+    double L = 0;
+    for (const auto& p : paths) {
+        for (size_t i = 0; i < p.size(); ++i) {
+            const auto& a = p[i];
+            const auto& b = p[(i + 1) % p.size()];
+            const double dx = double(b.x) - double(a.x);
+            const double dy = double(b.y) - double(a.y);
+            L += std::sqrt(dx * dx + dy * dy);
+        }
+    }
+    return L;
+}
+
+}  // namespace adaptive_trace
+#define ATRACE(expr) \
+    do { \
+        if (adaptive_trace::enabled()) { \
+            std::cout << "[atrace cpu=" << std::fixed << std::setprecision(2) << adaptive_trace::cpu() \
+                      << "s] " << expr << std::endl; \
+        } \
+    } while (0)
 
 namespace AdaptivePath
 {
@@ -215,6 +464,14 @@ public:
         maxY = max(pt.y, maxY);
     }
 
+    void Expand(int64_t d)
+    {
+        minX -= d;
+        maxX += d;
+        minY -= d;
+        maxY += d;
+    }
+
     // line segment: two points
     BoundBox(const Point64& p1, const Point64& p2)
     {
@@ -237,7 +494,7 @@ public:
     }
 
     // for circle: center and radius
-    BoundBox(const Point64& center, long radius)
+    BoundBox(const Point64& center, int64_t radius)
     {
         minX = center.x - radius;
         maxX = center.x + radius;
@@ -246,13 +503,13 @@ public:
     }
 
     // bounds check - intersection
-    inline bool CollidesWith(const BoundBox& bb2)
+    inline bool CollidesWith(const BoundBox& bb2) const
     {
         return minX <= bb2.maxX && maxX >= bb2.minX && minY <= bb2.maxY && maxY >= bb2.minY;
     }
 
     // bounds check -  contains
-    inline bool Contains(const BoundBox& bb2)
+    inline bool Contains(const BoundBox& bb2) const
     {
         return minX <= bb2.minX && maxX >= bb2.maxX && minY <= bb2.minY && maxY >= bb2.maxY;
     }
@@ -367,6 +624,51 @@ void ScaleDownPaths(Paths64& paths, long scaleFactor)
             pt.y /= scaleFactor;
         }
     }
+}
+
+// Default Ramer-Douglas-Peucker tolerance for the inherited cleared area, in micrometres.
+constexpr double SEED_EPS_UM_DEFAULT = 10.0;
+
+// ADAPTIVE_SEED_EPS=<micrometres>: Ramer-Douglas-Peucker tolerance applied to the cleared
+// area that a rest-machining operation inherits from the previous one. 0 disables it.
+inline double seedEpsUm()
+{
+    static double e = -1;
+    if (e < 0) {
+        const char* v = std::getenv("ADAPTIVE_SEED_EPS");
+        e = v ? std::max(0.0, atof(v)) : SEED_EPS_UM_DEFAULT;
+    }
+    return e;
+}
+
+//! Ramer-Douglas-Peucker decimation of a set of closed rings, with the self-intersections
+//! RDP can introduce cleaned up afterwards. \a epsScaled is in Clipper units.
+static void DecimateClosedPaths(Paths64& paths, double epsScaled)
+{
+    if (epsScaled <= 0 || paths.empty()) {
+        return;
+    }
+    Paths64 out = RamerDouglasPeucker(paths, epsScaled);
+    std::erase_if(out, [](const Path64& p) { return p.size() < 3; });
+    out = Union(out, FillRule::EvenOdd);
+    paths.swap(out);
+}
+
+//! Net area of a polygon set (Clipper even-odd output: outer rings positive, holes negative).
+static double NetArea(const Paths64& paths)
+{
+    double a = 0;
+    for (const Path64& p : paths) {
+        a += Area(p);
+    }
+    return a;
+}
+
+//! Area of the symmetric difference of two polygon sets, in Clipper units squared.
+static double SymDiffArea(const Paths64& a, const Paths64& b)
+{
+    Paths64 x = Xor(a, b, FillRule::EvenOdd);
+    return fabs(NetArea(x));
 }
 
 
@@ -916,17 +1218,24 @@ public:
     }
     inline void Start()
     {
-#ifdef DEV_MODE
+#ifndef DEV_MODE
+        if (!adaptive_trace::enabled()) {
+            return;
+        }
+#endif
         start_ticks = clock();
         if (running) {
             cerr << "PerfCounter already running:" << name << endl;
         }
         running = true;
-#endif
     }
     inline void Stop()
     {
-#ifdef DEV_MODE
+#ifndef DEV_MODE
+        if (!adaptive_trace::enabled()) {
+            return;
+        }
+#endif
         if (!running) {
             cerr << "PerfCounter not running:" << name << endl;
         }
@@ -934,7 +1243,11 @@ public:
         start_ticks = clock();
         count++;
         running = false;
-#endif
+    }
+    void PrintTotals()
+    {
+        cout << "  perf " << name.c_str() << ": " << (double(total_ticks) / CLOCKS_PER_SEC) << "s/"
+             << count << " calls";
     }
     void DumpResults()
     {
@@ -967,6 +1280,276 @@ PerfCounter Perf_IsClearPath("IsClearPath");
 //***********************************
 // Cleared area bounding support
 //***********************************
+static inline int OrientSign(const Point64& a, const Point64& b, const Point64& c)
+{
+#ifdef __SIZEOF_INT128__
+    const __int128 v = __int128(b.x - a.x) * __int128(c.y - a.y)
+        - __int128(b.y - a.y) * __int128(c.x - a.x);
+    return (v > 0) - (v < 0);
+#else
+    const int64_t v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    return (v > 0) - (v < 0);
+#endif
+}
+
+// Uniform grid over the edges of a set of polygons (a cleared-area window or its erosion),
+// for local queries: nearest-edge distance by ring expansion, even-odd containment from a
+// cached cell-centre parity plus the crossings inside the cell, and banded segment distance.
+// All answers equal the brute-force ones over the same polygons.
+class EdgeGrid
+{
+public:
+    void Build(const Paths64& polys, const BoundBox& box, bool skipBoxEdges, int cellsPerSide = 64)
+    {
+        n = cellsPerSide;
+        minX = box.minX;
+        minY = box.minY;
+        cellW = max<int64_t>(1, (box.maxX - box.minX) / n + 1);
+        cellH = max<int64_t>(1, (box.maxY - box.minY) / n + 1);
+        edges.clear();
+        for (const Path64& poly : polys) {
+            const size_t m = poly.size();
+            if (m < 2) {
+                continue;
+            }
+            for (size_t i = 0; i < m; i++) {
+                const Point64& a = poly[i > 0 ? i - 1 : m - 1];
+                const Point64& b = poly[i];
+                if (skipBoxEdges
+                    && ((a.x == b.x && (a.x == box.minX || a.x == box.maxX))
+                        || (a.y == b.y && (a.y == box.minY || a.y == box.maxY)))) {
+                    continue;
+                }
+                edges.emplace_back(a, b);
+            }
+        }
+        cells.assign(size_t(n) * n, {});
+        for (size_t e = 0; e < edges.size(); e++) {
+            int x0, y0, x1, y1;
+            cellOf(edges[e].first, x0, y0);
+            cellOf(edges[e].second, x1, y1);
+            for (int y = min(y0, y1); y <= max(y0, y1); y++) {
+                for (int x = min(x0, x1); x <= max(x0, x1); x++) {
+                    cells[size_t(y) * n + x].push_back(int(e));
+                }
+            }
+        }
+        parity.assign(size_t(n) * n, -1);
+        centre.assign(size_t(n) * n, Point64());
+        stamp.assign(edges.size(), 0);
+        stampCounter = 0;
+        this->polys = &polys;
+    }
+
+    // squared distance to the nearest edge; edges farther than sqrt(limitSqrd) are not
+    // examined, in which case a value >= limitSqrd is returned
+    double NearestDistSqrd(const Point64& p, double limitSqrd) const
+    {
+        int cx, cy;
+        cellOf(p, cx, cy);
+        double best = __DBL_MAX__;
+        stampCounter++;
+        const double cellMin = double(min(cellW, cellH));
+        for (int r = 0;; r++) {
+            const double ringMin = r > 0 ? (r - 1) * cellMin : 0;
+            if (ringMin * ringMin >= min(best, limitSqrd)) {
+                break;
+            }
+            const int y0 = cy - r, y1 = cy + r, x0 = cx - r, x1 = cx + r;
+            if (y0 < 0 && y1 >= n && x0 < 0 && x1 >= n) {
+                break;  // ring entirely outside the grid
+            }
+            for (int y = y0; y <= y1; y++) {
+                if (y < 0 || y >= n) {
+                    continue;
+                }
+                const bool edgeRow = (y == y0 || y == y1);
+                for (int x = x0; x <= x1; x += (edgeRow ? 1 : (x1 - x0 > 0 ? x1 - x0 : 1))) {
+                    if (x < 0 || x >= n) {
+                        continue;
+                    }
+                    for (int e : cells[size_t(y) * n + x]) {
+                        if (stamp[e] == stampCounter) {
+                            continue;
+                        }
+                        stamp[e] = stampCounter;
+                        Point64 clp;
+                        double par;
+                        best = min(
+                            best,
+                            DistancePointToLineSegSquared(edges[e].first, edges[e].second, p, clp, par)
+                        );
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    // even-odd containment; exact for points not on an edge
+    bool Inside(const Point64& p) const
+    {
+        int cx, cy;
+        cellOf(p, cx, cy);
+        const size_t ci = size_t(cy) * n + cx;
+        Point64 c(minX + cx * cellW + cellW / 2, minY + cy * cellH + cellH / 2);
+        if (parity[ci] < 0) {
+            // reference parity of the cell centre (nudge off any edge)
+            for (int k = 0; k < 8; k++) {
+                bool onEdge = false;
+                int par = 0;
+                for (const Path64& poly : *polys) {
+                    const PointInPolygonResult r = PointInPolygon(c, poly);
+                    if (r == PointInPolygonResult::IsOn) {
+                        onEdge = true;
+                        break;
+                    }
+                    if (r == PointInPolygonResult::IsInside) {
+                        par ^= 1;
+                    }
+                }
+                if (!onEdge) {
+                    parity[ci] = static_cast<signed char>(par);
+                    centre[ci] = c;
+                    break;
+                }
+                c = Point64(c.x + 1, c.y + 1);
+            }
+            if (parity[ci] < 0) {
+                // give up on the cache: brute force
+                int par = 0;
+                for (const Path64& poly : *polys) {
+                    if (PointInPolygon(p, poly) != PointInPolygonResult::IsOutside) {
+                        par ^= 1;
+                    }
+                }
+                return par == 1;
+            }
+        }
+        else {
+            c = centre[ci];
+        }
+        // crossings of segment c->p with the edges of this cell (half-open rules)
+        int crossings = 0;
+        if (c.x != p.x || c.y != p.y) {
+            for (int e : cells[ci]) {
+                const Point64& u = edges[e].first;
+                const Point64& v = edges[e].second;
+                if ((OrientSign(c, p, u) > 0) == (OrientSign(c, p, v) > 0)) {
+                    continue;
+                }
+                if ((OrientSign(u, v, c) > 0) != (OrientSign(u, v, p) > 0)) {
+                    crossings++;
+                }
+            }
+        }
+        return (parity[ci] ^ (crossings & 1)) == 1;
+    }
+
+    // true if any edge is nearer than sqrt(limitSqrd) to segment ab
+    bool SegmentWithin(const Point64& a, const Point64& b, double limitSqrd) const
+    {
+        const int64_t pad = int64_t(sqrt(limitSqrd)) + 1;
+        BoundBox bb(a);
+        bb.AddPoint(b);
+        bb.Expand(pad);
+        int x0, y0, x1, y1;
+        cellOf(Point64(bb.minX, bb.minY), x0, y0);
+        cellOf(Point64(bb.maxX, bb.maxY), x1, y1);
+        stampCounter++;
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                for (int e : cells[size_t(y) * n + x]) {
+                    if (stamp[e] == stampCounter) {
+                        continue;
+                    }
+                    stamp[e] = stampCounter;
+                    if (SegmentSegmentDistSqrd(a, b, edges[e].first, edges[e].second) < limitSqrd) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool Empty() const
+    {
+        return edges.empty();
+    }
+
+private:
+    void cellOf(const Point64& p, int& x, int& y) const
+    {
+        x = int(max<int64_t>(0, min<int64_t>(n - 1, (p.x - minX) / cellW)));
+        y = int(max<int64_t>(0, min<int64_t>(n - 1, (p.y - minY) / cellH)));
+    }
+    static double SegmentSegmentDistSqrd(
+        const Point64& a,
+        const Point64& b,
+        const Point64& c,
+        const Point64& d
+    )
+    {
+        const int d1 = OrientSign(c, d, a), d2 = OrientSign(c, d, b), d3 = OrientSign(a, b, c),
+                  d4 = OrientSign(a, b, d);
+        if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+            return 0;
+        }
+        Point64 clp;
+        double par;
+        double m = DistancePointToLineSegSquared(c, d, a, clp, par);
+        m = min(m, DistancePointToLineSegSquared(c, d, b, clp, par));
+        m = min(m, DistancePointToLineSegSquared(a, b, c, clp, par));
+        m = min(m, DistancePointToLineSegSquared(a, b, d, clp, par));
+        return m;
+    }
+
+    int n = 64;
+    int64_t minX = 0, minY = 0, cellW = 1, cellH = 1;
+    std::vector<std::pair<Point64, Point64>> edges;
+    std::vector<std::vector<int>> cells;
+    mutable std::vector<signed char> parity;
+    mutable std::vector<Point64> centre;
+    mutable std::vector<unsigned> stamp;
+    mutable unsigned stampCounter = 0;
+    const Paths64* polys = nullptr;
+};
+
+// Clip a set of closed paths (Clipper union output, even-odd/non-zero equivalent) to an
+// axis-aligned box. Polygons whose bounding box does not touch the box cannot change the
+// fill inside it and are skipped. The result describes exactly the same area as the input
+// inside the box, so any boolean operation with a shape lying inside the box gives the same
+// answer whether it is evaluated against the input or against the clipped result.
+static void ClipPathsToBox(const Paths64& paths, const BoundBox& box, Paths64& out)
+{
+    out.clear();
+    Paths64 subj;
+    for (const Path64& p : paths) {
+        if (p.empty()) {
+            continue;
+        }
+        BoundBox pb(p.front());
+        for (const auto& pt : p) {
+            pb.AddPoint(pt);
+        }
+        if (!pb.CollidesWith(box)) {
+            continue;
+        }
+        subj.push_back(p);
+    }
+    if (subj.empty()) {
+        return;
+    }
+    Path64 rect = {
+        Point64(box.minX, box.minY),
+        Point64(box.maxX, box.minY),
+        Point64(box.maxX, box.maxY),
+        Point64(box.minX, box.maxY)
+    };
+    out = Intersect(subj, Paths64 {rect}, FillRule::EvenOdd);
+}
+
 class ClearedArea
 {
 public:
@@ -980,6 +1563,7 @@ public:
         clearedPaths = paths;
         bboxPathsInvalid = true;
         bboxClippedInvalid = true;
+        invalidateWindows();
     }
 
     void AddClearedPaths(const Paths64& paths)
@@ -988,6 +1572,7 @@ public:
         clearedPaths = SimplifyPathsFilterPancakes(clearedPaths, CLEAN_POLYGONS_TOLERANCE);
         bboxPathsInvalid = true;
         bboxClippedInvalid = true;
+        invalidateWindows();
     }
 
     void ExpandCleared(const Path64& toClearToolPath)
@@ -1001,7 +1586,122 @@ public:
         clearedPaths = SimplifyPathsFilterPancakes(clearedPaths, CLEAN_POLYGONS_TOLERANCE);
         bboxPathsInvalid = true;
         bboxClippedInvalid = true;
+        invalidateWindows();
         Perf_ExpandCleared.Stop();
+    }
+
+    // Cleared area restricted to a window that contains \a query. Exact inside the window
+    // (see ClipPathsToBox). Cached: the window is made much larger than the query so that a
+    // sequence of nearby queries (link resolution, lead paths) is served from one clip.
+    struct Erosion
+    {
+        double radius;
+        Paths64 paths;
+        EdgeGrid grid;
+    };
+    struct Window
+    {
+        BoundBox box;
+        Paths64 paths;
+        std::vector<std::unique_ptr<Erosion>> eroded;  // per erosion radius
+        EdgeGrid grid;                                 // edges of paths (box edges skipped)
+        bool gridBuilt = false;
+        unsigned long lastUse = 0;
+        bool valid = false;
+    };
+
+    // \a margin: the query must stay at least this far from the window edge (needed when the
+    // caller erodes the window, since the window edge then acts as a fake boundary)
+    Window& FindWindow(const BoundBox& query, int64_t margin)
+    {
+        // small LRU: the link scan probes alternate between two areas, a single entry thrashes
+        windowUseCounter++;
+        Window* lru = &windows[0];
+        Window* best = nullptr;
+        double bestArea = __DBL_MAX__;
+        for (Window& w : windows) {
+            if (w.valid) {
+                BoundBox inner = w.box;
+                inner.Expand(-margin);
+                if (inner.Contains(query)) {
+                    // prefer the smallest containing window (finer grids, fewer edges per query)
+                    const double area = double(w.box.maxX - w.box.minX) * double(w.box.maxY - w.box.minY);
+                    if (area < bestArea) {
+                        bestArea = area;
+                        best = &w;
+                    }
+                }
+            }
+            if (!w.valid || w.lastUse < lru->lastUse) {
+                lru = &w;
+            }
+        }
+        if (best) {
+            best->lastUse = windowUseCounter;
+            return *best;
+        }
+        const double t0 = adaptive_trace::cpu();
+        const int64_t extent = max(query.maxX - query.minX, query.maxY - query.minY);
+        const int64_t grow = max(max(2 * extent, 8 * toolRadiusScaled), 2 * margin);
+        lru->box = query;
+        lru->box.Expand(grow);
+        ClipPathsToBox(clearedPaths, lru->box, lru->paths);
+        lru->eroded.clear();
+        lru->gridBuilt = false;
+        lru->valid = true;
+        lru->lastUse = windowUseCounter;
+        adaptive_trace::windowRecomputes++;
+        adaptive_trace::addAtomic(adaptive_trace::windowTime, adaptive_trace::cpu() - t0);
+        return *lru;
+    }
+
+    const Paths64& GetClearedWindow(const BoundBox& query, const BoundBox** windowBoxOut = nullptr)
+    {
+        Window& w = FindWindow(query, 0);
+        if (windowBoxOut) {
+            *windowBoxOut = &w.box;
+        }
+        return w.paths;
+    }
+
+    // Cleared area eroded by \a radius, restricted to a window; exact for geometry inside the
+    // window shrunk by radius (the window edge acts as a boundary for the erosion). Used by the
+    // link search probes: "the tool disc of radius R around p fits in the cleared area" is
+    // "p lies in the cleared area eroded by R".
+    const Erosion& GetErodedWindow(const BoundBox& query, double radius)
+    {
+        Window& w = FindWindow(query, int64_t(radius) + int64_t(4 * 48));
+        for (auto& e : w.eroded) {
+            if (e->radius == radius) {
+                return *e;
+            }
+        }
+        const double t0 = adaptive_trace::cpu();
+        w.eroded.emplace_back(std::make_unique<Erosion>());
+        Erosion& er = *w.eroded.back();
+        er.radius = radius;
+        er.paths = OffsetPaths(w.paths, -radius);
+        er.grid.Build(er.paths, w.box, false, gridCells(w.box));
+        adaptive_trace::erosions++;
+        adaptive_trace::addAtomic(adaptive_trace::erosionTime, adaptive_trace::cpu() - t0);
+        return er;
+    }
+
+    int gridCells(const BoundBox& box) const
+    {
+        const int64_t extent = max(box.maxX - box.minX, box.maxY - box.minY);
+        return int(max<int64_t>(32, min<int64_t>(256, extent / max<int64_t>(1, toolRadiusScaled))));
+    }
+
+    // window + its edge grid (window-box edges excluded) for nearest-boundary queries
+    const Window& GetClearedWindowGrid(const BoundBox& query)
+    {
+        Window& w = FindWindow(query, 0);
+        if (!w.gridBuilt) {
+            w.grid.Build(w.paths, w.box, true, gridCells(w.box));
+            w.gridBuilt = true;
+        }
+        return w;
     }
 
     // get cleared area/poly bounded to toolbox
@@ -1062,7 +1762,55 @@ private:
     bool bboxClippedInvalid = false;
     bool bboxPathsInvalid = false;
     int clearedBoundedWindowScale = 10;
+
+    Window windows[4];
+    unsigned long windowUseCounter = 0;
+
+    void invalidateWindows()
+    {
+        for (Window& w : windows) {
+            w.valid = false;
+        }
+    }
 };
+
+// Squared distance from \a pt to the boundary of the cleared area, exact, but computed on
+// a cached window whenever that is provably sufficient: segments generated by the window
+// clip lie on the window box and are ignored; if the closest remaining segment is nearer
+// than the window box itself, no boundary segment outside the window can be closer, so the
+// result equals the whole-polygon distance. Otherwise the whole polygon is searched.
+static double DistancePointToClearedSqrd(
+    ClearedArea& cleared,
+    const Point64& pt,
+    Point64& closestPointOnPath,
+    size_t& clpPathIndex,
+    size_t& clpSegmentIndex,
+    double& clpParameter
+)
+{
+    if (adaptive_trace::useWindow()) {
+        const auto& w = cleared.GetClearedWindowGrid(BoundBox(pt));
+        const BoundBox* box = &w.box;
+        const double toEdge = double(
+            min(min(pt.x - box->minX, box->maxX - pt.x), min(pt.y - box->minY, box->maxY - pt.y))
+        );
+        if (toEdge > 0) {
+            // only the distance is used by the callers (side selection in the link scan)
+            const double minDistSq = w.grid.NearestDistSqrd(pt, toEdge * toEdge);
+            if (minDistSq < toEdge * toEdge) {
+                return minDistSq;
+            }
+        }
+    }
+    return DistancePointToPathsSqrd(
+        cleared.GetCleared(),
+        pt,
+        closestPointOnPath,
+        clpPathIndex,
+        clpSegmentIndex,
+        clpParameter
+    );
+}
 
 //***************************************
 // Linear Interpolation - area vs angle
@@ -1784,6 +2532,7 @@ std::list<AdaptiveOutput> Adaptive2d::Execute(
     stepOverScaled = toolRadiusScaled * stepOverFactor;
     progressCallback = &progressCallbackFn;
     lastProgressTime = clock();
+    lastProgressWall = std::chrono::steady_clock::now();
     stopProcessing = false;
 
     if (helixRampTargetDiameter < NTOL) {
@@ -1855,6 +2604,34 @@ std::list<AdaptiveOutput> Adaptive2d::Execute(
         initialClearedPaths.push_back(p);
     }
     initialClearedPaths = Union(initialClearedPaths, FillRule::EvenOdd);
+
+    // Rest machining seeds the cleared area with the whole swept toolpath of the previous
+    // operation. Decimate the seed once before anything downstream sees it so arc-approximation
+    // vertices from a trochoidal pass don't penalize every cleared-area query.
+    if (!initialClearedPaths.empty()) {
+        const size_t v0 = adaptive_trace::verts(initialClearedPaths);
+        if (adaptive_trace::enabled()) {
+            const Paths64 ref = initialClearedPaths;
+            const double refA = fabs(NetArea(ref)) / (scaleFactor * scaleFactor);
+            std::ostringstream o;
+            o << "seed decimation sweep: verts=" << v0 << " area=" << std::fixed
+              << std::setprecision(4) << refA << "mm2";
+            for (double um : {1.0, 5.0, 10.0, 25.0, 50.0}) {
+                Paths64 t = ref;
+                DecimateClosedPaths(t, um * 1e-3 * scaleFactor);
+                o << " | " << um << "um verts=" << adaptive_trace::verts(t) << " ("
+                  << std::setprecision(1) << (100.0 * double(adaptive_trace::verts(t)) / double(v0))
+                  << "%) symdiff=" << std::setprecision(5)
+                  << (SymDiffArea(ref, t) / (scaleFactor * scaleFactor)) << "mm2";
+            }
+            ATRACE(o.str());
+        }
+        DecimateClosedPaths(initialClearedPaths, seedEpsUm() * 1e-3 * scaleFactor);
+        ATRACE(
+            "seed: " << v0 << " -> " << adaptive_trace::verts(initialClearedPaths)
+                     << " vertices at eps=" << seedEpsUm() << "um"
+        );
+    }
 
     stockInputPaths = Union(stockInputPaths, FillRule::EvenOdd);
 
@@ -2403,15 +3180,37 @@ bool Adaptive2d::FindEntryPoint(
     Paths64 checkPaths = Difference(toolBoundPaths, clearedArea.GetCleared(), FillRule::EvenOdd);
 
     for (int iter = 0; iter < 10; iter++) {
-        double step = MIN_STEP_CLIPPER;
-        double currentDelta = -1;
-        incOffset = OffsetPaths(checkPaths, currentDelta, EndType::Polygon, JoinType::Square);
-        while (!incOffset.empty()) {
-            incOffset = OffsetPaths(checkPaths, currentDelta, EndType::Polygon, JoinType::Square);
-            if (!incOffset.empty()) {
+        // Find the deepest inset of checkPaths: the last non-empty erosion by -1 - m*step.
+        // Erosion is monotone in the delta (a deeper inset is a subset of a shallower one), so
+        // the largest m with a non-empty result is found by exponential + binary search in
+        // O(log M) ClipperOffset executions instead of a linear scan of M executions.
+        ClipperOffset clipof(2.0, 0.25);
+        clipof.AddPaths(checkPaths, JoinType::Square, EndType::Polygon);
+        const double step = MIN_STEP_CLIPPER;
+        const auto erode = [&](long m, Paths64& out) {
+            out.clear();
+            clipof.Execute(-1.0 - double(m) * step, out);
+            return !out.empty();
+        };
+        if (erode(0, incOffset)) {
+            long lo = 0;  // largest m known to be non-empty
+            lastValidOffset = incOffset;
+            long hi = 1;  // candidate; grows until empty
+            while (erode(hi, incOffset)) {
+                lo = hi;
                 lastValidOffset = incOffset;
+                hi *= 2;
             }
-            currentDelta -= step;
+            while (hi - lo > 1) {  // invariant: erode(lo) non-empty, erode(hi) empty
+                const long mid = lo + (hi - lo) / 2;
+                if (erode(mid, incOffset)) {
+                    lo = mid;
+                    lastValidOffset = incOffset;
+                }
+                else {
+                    hi = mid;
+                }
+            }
         }
         for (size_t i = 0; i < lastValidOffset.size(); i++) {
             if (!lastValidOffset[i].empty()) {
@@ -2502,18 +3301,89 @@ bool Adaptive2d::FindEntryPoint(
 }
 
 //************************************************************
+//  ProbeClear - clearance test used by the link search
+//
+//  Same question as IsClearPath ("does the tool swept along tp, grown by the safety
+//  clearance, stay inside the cleared area"), answered for the two shapes the search
+//  uses - a point and a segment - by point-in-polygon / segment-crossing tests against
+//  the cleared area eroded by (tool radius + clearance), instead of a full Clipper
+//  boolean per probe. Geometrically equivalent (both sides discretise arcs with the
+//  same Clipper tolerance, 0.25 units); ADAPTIVE_EXACT_PROBES=1 restores the boolean.
+//***********************************************************
+bool Adaptive2d::ProbeClear(const Path64& tp, ClearedArea& cleared, double safetyClearance)
+{
+    if (adaptive_trace::exactProbes() || !adaptive_trace::useWindow() || tp.empty()
+        || tp.size() > 2) {
+        return IsClearPath(tp, cleared, safetyClearance);
+    }
+    constexpr double PROBE_BAND = 4.0;
+    constexpr double PROBE_BAND_SQ = PROBE_BAND * PROBE_BAND;
+    BoundBox q(tp.front());
+    for (const auto& pt : tp) {
+        q.AddPoint(pt);
+    }
+    const double radius = toolRadiusScaled + safetyClearance;
+    const auto& er = cleared.GetErodedWindow(q, radius);
+    if (er.paths.empty() || er.grid.Empty()) {
+        return IsClearPath(tp, cleared, safetyClearance);
+    }
+    if (er.grid.NearestDistSqrd(tp.front(), PROBE_BAND_SQ) < PROBE_BAND_SQ) {
+        return IsClearPath(tp, cleared, safetyClearance);
+    }
+    const bool insideA = er.grid.Inside(tp.front());
+    if (tp.size() == 1) {
+        adaptive_trace::isClearCalls++;
+        adaptive_trace::fastProbes++;
+        return insideA;
+    }
+    if (er.grid.NearestDistSqrd(tp.back(), PROBE_BAND_SQ) < PROBE_BAND_SQ) {
+        return IsClearPath(tp, cleared, safetyClearance);
+    }
+    const bool insideB = er.grid.Inside(tp.back());
+    if (!insideA || !insideB) {
+        adaptive_trace::isClearCalls++;
+        adaptive_trace::fastProbes++;
+        return false;
+    }
+    // both ends well inside: clear unless the segment comes within the band of the boundary
+    if (er.grid.SegmentWithin(tp.front(), tp.back(), PROBE_BAND_SQ)) {
+        return IsClearPath(tp, cleared, safetyClearance);
+    }
+    adaptive_trace::isClearCalls++;
+    adaptive_trace::fastProbes++;
+    return true;
+}
+
+//************************************************************
 //  IsClearPath - returns true if path is clear from obstacles
 //***********************************************************
 bool Adaptive2d::IsClearPath(const Path64& tp, ClearedArea& cleared, double safetyClearance)
 {
     Perf_IsClearPath.Start();
+    const double tr0 = adaptive_trace::cpu();
+    adaptive_trace::isClearCalls++;
     Paths64 toolShape = OffsetPath(tp, toolRadiusScaled + safetyClearance, EndType::Round);
-    Paths64 crossing = Difference(toolShape, cleared.GetCleared(), FillRule::EvenOdd);
+    Paths64 crossing;
+    if (adaptive_trace::useWindow() && !tp.empty()) {
+        // The swept tool shape lies within bbox(tp) grown by the offset radius; anything
+        // of the cleared area outside that box cannot intersect it, so the difference is
+        // identical when evaluated against the windowed cleared area (exact, not approximate).
+        BoundBox q(tp.front());
+        for (const auto& pt : tp) {
+            q.AddPoint(pt);
+        }
+        q.Expand(int64_t(toolRadiusScaled + safetyClearance + 4 * MIN_STEP_CLIPPER));
+        crossing = Difference(toolShape, cleared.GetClearedWindow(q), FillRule::EvenOdd);
+    }
+    else {
+        crossing = Difference(toolShape, cleared.GetCleared(), FillRule::EvenOdd);
+    }
     double collisionArea = 0;
     for (auto& p : crossing) {
         collisionArea += Area(p);
     }
     Perf_IsClearPath.Stop();
+    adaptive_trace::addAtomic(adaptive_trace::isClearTime, adaptive_trace::cpu() - tr0);
     return collisionArea < 1.0;
 }
 
@@ -2580,19 +3450,34 @@ bool Adaptive2d::ResolveLinkPath(
     Path64& output
 )
 {
-    // Future work: reimplement this function with a modified version of the
-    // algorithm from https://annas-archive.li/scidb/10.1002/net.3230140304/
-    // 1) offset cleared area by tool radius, to effectively reduce the tool to a point
-    // 2) actually further offset by whatever distance we want G0 to be from stock
-    // 3) if start/end are outside that area, generate straight-line paths to them
-    // 4) perform delaunay triangulation with clipper 2 (needs upgraded clipper!)
-    // 5) do shortest path search along the triangulation from start to end,
-    // producing a triangle strip (exact details tbd)
-    // 6) finish the shortest path algorithm as specified in the paper
-    // The result is O(n log n) shortest path (up to selection of the
-    // appropriate triangle strip), which should be an improvement in both run
-    // time and result over our current algorithm
+    // Shortest-path grid search first; if it finds nothing, the old lateral-scan heuristic
+    // gets a (small, deterministic) chance, since the two fail on different geometries.
+    // ADAPTIVE_LINK_SEARCH=scan selects the heuristic alone (debugging / reference).
+    static const bool useScanOnly = []() {
+        const char* v = std::getenv("ADAPTIVE_LINK_SEARCH");
+        return v && std::string(v) == "scan";
+    }();
+    const long budget = adaptive_trace::probeBudgetOverride() >= 0
+        ? adaptive_trace::probeBudgetOverride()
+        : max(0L, linkSearchBudget);
+    if (useScanOnly) {
+        return ResolveLinkPathScan(startPoint, endPoint, clearedArea, output, budget);
+    }
+    if (ResolveLinkPathGrid(startPoint, endPoint, clearedArea, output)) {
+        return true;
+    }
+    const long scanBudget = budget > 0 ? min(budget, 20000L) : 20000L;
+    return ResolveLinkPathScan(startPoint, endPoint, clearedArea, output, scanBudget);
+}
 
+bool Adaptive2d::ResolveLinkPathScan(
+    const Point64& startPoint,
+    const Point64& endPoint,
+    ClearedArea& clearedArea,
+    Path64& output,
+    long workBudget
+)
+{
     vector<pair<Point64, Point64>> queue;
     queue.emplace_back(startPoint, endPoint);
     Path64 checkPath;
@@ -2609,6 +3494,36 @@ bool Adaptive2d::ResolveLinkPath(
     }
     long limit = 10000;
 
+    struct ResolveTrace
+    {
+        double t0 = adaptive_trace::cpu();
+        long isc0 = adaptive_trace::isClearCalls.load();
+        long work0 = adaptive_trace::workUnits.load();
+        long scan0 = adaptive_trace::scanIters.load();
+        double dd;
+        size_t verts;
+        long* cntp;
+        vector<pair<Point64, Point64>>* q;
+        ~ResolveTrace()
+        {
+            const double dt = adaptive_trace::cpu() - t0;
+            adaptive_trace::resolveCalls++;
+            adaptive_trace::addAtomic(adaptive_trace::resolveTime, dt);
+            if (adaptive_trace::enabled() && dt > 0.05) {
+                std::cout << "[atrace cpu=" << std::fixed << std::setprecision(2)
+                          << adaptive_trace::cpu() << "s] ResolveLinkPath: " << dt
+                          << "s direct=" << std::setprecision(1) << dd << "mm clearedVerts=" << verts
+                          << " isClear+=" << (adaptive_trace::isClearCalls.load() - isc0)
+                          << " scanIters+=" << (adaptive_trace::scanIters.load() - scan0)
+                          << " work=" << (adaptive_trace::workUnits.load() - work0)
+                          << " segs=" << *cntp << " queueLeft=" << q->size() << std::endl;
+            }
+        }
+    } resolveTrace;
+    resolveTrace.dd = directDistance / scaleFactor;
+    resolveTrace.verts = adaptive_trace::verts(clearedArea.GetCleared());
+    adaptive_trace::resolveT0.store(resolveTrace.t0, std::memory_order_relaxed);
+
     double clearance = stepOverScaled;
     double offClearance = 2 * stepOverScaled;
     if (offClearance > directDistance / 2) {
@@ -2617,6 +3532,9 @@ bool Adaptive2d::ResolveLinkPath(
     }
 
     long cnt = 0;
+    resolveTrace.cntp = &cnt;
+    resolveTrace.q = &queue;
+    const long budget = workBudget;
 
     // to hold CLP results
     Point64 clp;
@@ -2624,7 +3542,7 @@ bool Adaptive2d::ResolveLinkPath(
     size_t sindex;
     double par;
 
-    // put a time limit on the resolving the link path
+    // put a time limit on resolving the link path
     clock_t time_limit = (clock_t)(max(keepToolDownDistRatio, 3.0) * CLOCKS_PER_SEC / 6);
 
     clock_t time_out = clock() + time_limit;
@@ -2633,7 +3551,9 @@ bool Adaptive2d::ResolveLinkPath(
         if (stopProcessing) {
             return false;
         }
-        if (clock() > time_out) {
+        const long workNow = ++adaptive_trace::workUnits;
+        if ((budget > 0 && workNow - resolveTrace.work0 > budget)
+            || (!adaptive_trace::deterministic() && clock() > time_out)) {
             cout << "Unable to resolve tool down linking path (limit reached)." << endl;
             return false;
         }
@@ -2667,8 +3587,8 @@ bool Adaptive2d::ResolveLinkPath(
         checkPath.clear();
         if (pointPair.first == startPoint) {
             checkPath.push_back(Point64(
-                pointPair.first.x + offClearance * direction.x,
-                pointPair.first.y + offClearance * direction.y
+                int64_t(pointPair.first.x + offClearance * direction.x),
+                int64_t(pointPair.first.y + offClearance * direction.y)
             ));
         }
         else {
@@ -2676,15 +3596,15 @@ bool Adaptive2d::ResolveLinkPath(
         }
         if (pointPair.second == endPoint) {
             checkPath.push_back(Point64(
-                pointPair.second.x - offClearance * direction.x,
-                pointPair.second.y - offClearance * direction.y
+                int64_t(pointPair.second.x - offClearance * direction.x),
+                int64_t(pointPair.second.y - offClearance * direction.y)
             ));
         }
         else {
             checkPath.push_back(pointPair.second);
         }
 
-        if (IsClearPath(checkPath, clearedArea, clearance)) {
+        if (ProbeClear(checkPath, clearedArea, clearance)) {
             totalLength += sqrt(DistanceSqrd(pointPair.first, pointPair.second));
             if (totalLength > keepToolDownDistRatio * directDistance) {
                 return false;
@@ -2702,43 +3622,65 @@ bool Adaptive2d::ResolveLinkPath(
             PointD pDir(-direction.y, direction.x);
             // find mid point
             Point64 midPoint(
-                0.5 * double(pointPair.first.x + pointPair.second.x),
-                0.5 * double(pointPair.first.y + pointPair.second.y)
+                int64_t(0.5 * double(pointPair.first.x + pointPair.second.x)),
+                int64_t(0.5 * double(pointPair.first.y + pointPair.second.y))
             );
             for (long i = 1;; i++) {
                 if (stopProcessing) {
                     return false;
                 }
-                double offset = i * scanStep;
-                Point64 checkPoint1(midPoint.x + offset * pDir.x, midPoint.y + offset * pDir.y);
-                Point64 checkPoint2(midPoint.x - offset * pDir.x, midPoint.y - offset * pDir.y);
-
-                if (
-                    DistancePointToPathsSqrd(clearedArea.GetCleared(), checkPoint1, clp, pindex, sindex, par)
-                    < DistancePointToPathsSqrd(clearedArea.GetCleared(), checkPoint2, clp, pindex, sindex, par)
-                ) {
-                    // exchange points
-                    Point64 tmp = checkPoint2;
-                    checkPoint2 = checkPoint1;
-                    checkPoint1 = tmp;
+                adaptive_trace::scanIters++;
+                const long wNow = ++adaptive_trace::workUnits;
+                if (budget > 0 && wNow - resolveTrace.work0 > budget) {
+                    cout << "Unable to resolve tool down linking path (limit reached)." << endl;
+                    return false;
                 }
+                if (adaptive_trace::enabled() && (i % 2000) == 0) {
+                    ATRACE(
+                        "  ResolveLinkPath scan heartbeat: i="
+                        << i << " offset=" << std::setprecision(1) << (i * scanStep / scaleFactor)
+                        << "mm bound=" << (keepToolDownDistRatio * directDistance / scaleFactor)
+                        << "mm elapsedInCall=" << std::setprecision(2)
+                        << (adaptive_trace::cpu() - adaptive_trace::resolveT0.load())
+                        << "s timeLimit=" << (double(time_limit) / CLOCKS_PER_SEC) << "s"
+                    );
+                }
+                double offset = i * scanStep;
+                Point64 checkPoint1(
+                    int64_t(midPoint.x + offset * pDir.x),
+                    int64_t(midPoint.y + offset * pDir.y)
+                );
+                Point64 checkPoint2(
+                    int64_t(midPoint.x - offset * pDir.x),
+                    int64_t(midPoint.y - offset * pDir.y)
+                );
 
+                // The point farther from the cleared-area boundary is preferred when both
+                // sides are clear; when at most one side is clear the choice is forced, so
+                // the (comparatively expensive) distance queries are only made in that case.
                 checkPath.clear();
                 checkPath.push_back(checkPoint1);
-                if (IsClearPath(checkPath, clearedArea, clearance + 1)) {  // check if point clear
-                    queue.emplace_back(pointPair.first, checkPoint1);
-                    queue.emplace_back(checkPoint1, pointPair.second);
-                    break;
-                }
-                else {  // check the other side
-
-                    checkPath.clear();
-                    checkPath.push_back(checkPoint2);
-                    if (IsClearPath(checkPath, clearedArea, clearance + 1)) {
-                        queue.emplace_back(pointPair.first, checkPoint2);
-                        queue.emplace_back(checkPoint2, pointPair.second);
-                        break;
+                const bool clear1 = ProbeClear(checkPath, clearedArea, clearance + 1);
+                checkPath.clear();
+                checkPath.push_back(checkPoint2);
+                const bool clear2 = ProbeClear(checkPath, clearedArea, clearance + 1);
+                if (clear1 || clear2) {
+                    Point64 chosen = clear1 ? checkPoint1 : checkPoint2;
+                    if (clear1 && clear2
+                        && DistancePointToClearedSqrd(clearedArea, checkPoint1, clp, pindex, sindex, par)
+                            < DistancePointToClearedSqrd(
+                                clearedArea,
+                                checkPoint2,
+                                clp,
+                                pindex,
+                                sindex,
+                                par
+                            )) {
+                        chosen = checkPoint2;
                     }
+                    queue.emplace_back(pointPair.first, chosen);
+                    queue.emplace_back(chosen, pointPair.second);
+                    break;
                 }
                 if (offset > keepToolDownDistRatio * directDistance) {
                     return false;  // can't find keep tool down link
@@ -2754,6 +3696,301 @@ bool Adaptive2d::ResolveLinkPath(
     return true;
 }
 
+//************************************************************
+//  ResolveLinkPathGrid - tool-down link by shortest path search
+//***********************************************************
+bool Adaptive2d::ResolveLinkPathGrid(
+    const Point64& startPoint,
+    const Point64& endPoint,
+    ClearedArea& clearedArea,
+    Path64& output
+)
+{
+    const double directDistance = sqrt(DistanceSqrd(startPoint, endPoint));
+    double clearance = stepOverScaled;
+    double offClearance = 2 * stepOverScaled;
+    if (offClearance > directDistance / 2) {
+        offClearance = directDistance / 2;
+        clearance = 0;
+    }
+    const double radius = toolRadiusScaled + clearance;
+    const double maxLen = keepToolDownDistRatio * directDistance;
+    const double offSq = offClearance * offClearance;
+    struct GridTrace
+    {
+        double t0 = adaptive_trace::cpu();
+        long scan0 = adaptive_trace::scanIters.load();
+        double dd;
+        bool ok = false;
+        ~GridTrace()
+        {
+            const double dt = adaptive_trace::cpu() - t0;
+            adaptive_trace::resolveCalls++;
+            adaptive_trace::addAtomic(adaptive_trace::resolveTime, dt);
+            if (!ok) {
+                cout << "Unable to resolve tool down linking path (no path found)." << endl;
+            }
+            if (adaptive_trace::enabled() && dt > 0.05) {
+                std::cout << "[atrace cpu=" << std::fixed << std::setprecision(2)
+                          << adaptive_trace::cpu() << "s] ResolveLinkPathGrid: " << dt
+                          << "s direct=" << std::setprecision(1) << dd
+                          << "mm expanded=" << (adaptive_trace::scanIters.load() - scan0)
+                          << (ok ? " ok" : " FAILED") << std::endl;
+            }
+        }
+    } gridTrace;
+    gridTrace.dd = directDistance / scaleFactor;
+
+    // clearance predicate with the end-point exemption: the parts of the segment inside
+    // the exemption discs around the two end points are not checked
+    auto segmentClear = [&](Point64 a, Point64 b) {
+        auto clipOut = [&](Point64& p, const Point64& other, const Point64& centre) -> bool {
+            if (DistanceSqrd(p, centre) > offSq) {
+                return true;
+            }
+            const double dx = double(other.x - p.x), dy = double(other.y - p.y);
+            const double len = sqrt(dx * dx + dy * dy);
+            if (len < NTOL) {
+                return false;
+            }
+            const double ux = dx / len, uy = dy / len;
+            const double fx = double(p.x - centre.x), fy = double(p.y - centre.y);
+            const double bq = fx * ux + fy * uy;
+            const double cq = fx * fx + fy * fy - offSq;
+            const double disc = bq * bq - cq;
+            const double t = -bq + (disc > 0 ? sqrt(disc) : 0);
+            if (t >= len) {
+                return false;
+            }
+            p = Point64(int64_t(p.x + ux * t), int64_t(p.y + uy * t));
+            return true;
+        };
+        if (!clipOut(a, b, startPoint)) {
+            return true;
+        }
+        if (!clipOut(b, a, endPoint)) {
+            return true;
+        }
+        Path64 check;
+        check.push_back(a);
+        check.push_back(b);
+        return ProbeClear(check, clearedArea, clearance);
+    };
+
+    output.clear();
+    if (directDistance < NTOL || segmentClear(startPoint, endPoint)) {
+        output.push_back(startPoint);
+        output.push_back(endPoint);
+        gridTrace.ok = true;
+        return true;
+    }
+
+    // bounding box of the cleared area (nothing is free far outside it)
+    BoundBox clearedBB;
+    bool haveBB = false;
+    for (const Path64& p : clearedArea.GetCleared()) {
+        for (const Point64& pt : p) {
+            if (!haveBB) {
+                clearedBB = BoundBox(pt);
+                haveBB = true;
+            }
+            else {
+                clearedBB.AddPoint(pt);
+            }
+        }
+    }
+    if (!haveBB) {
+        return false;
+    }
+    const long budget = linkSearchBudget > 0 ? linkSearchBudget : LONG_MAX;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        double h = attempt == 0 ? max(stepOverScaled / 3.0, 2 * MIN_STEP_CLIPPER)
+                                : max(stepOverScaled / 2.0, 2 * MIN_STEP_CLIPPER);
+        BoundBox win(startPoint);
+        win.AddPoint(endPoint);
+        if (attempt == 0) {
+            win.Expand(int64_t(max(2.0 * directDistance, 16.0 * toolRadiusScaled)));
+        }
+        else {
+            win.Expand(int64_t(maxLen / 2 + toolRadiusScaled));
+        }
+        BoundBox lim = clearedBB;
+        lim.Expand(int64_t(offClearance + 2 * h));
+        win.minX = max(win.minX, lim.minX);
+        win.minY = max(win.minY, lim.minY);
+        win.maxX = min(win.maxX, lim.maxX);
+        win.maxY = min(win.maxY, lim.maxY);
+        win.AddPoint(startPoint);
+        win.AddPoint(endPoint);
+        const double ex = double(win.maxX - win.minX), ey = double(win.maxY - win.minY);
+        const double maxCells = 4.0e6;
+        const double est = (ex / h + 2) * (ey / h + 2);
+        if (est > maxCells) {
+            h *= sqrt(est / maxCells);
+        }
+        const int nx = int(ex / h) + 2, ny = int(ey / h) + 2;
+        const auto& er = clearedArea.GetErodedWindow(win, radius);
+        auto centre = [&](int cx, int cy) {
+            return Point64(win.minX + int64_t(cx * h + h / 2), win.minY + int64_t(cy * h + h / 2));
+        };
+        auto cellOf = [&](const Point64& p, int& cx, int& cy) {
+            cx = int(max(0.0, min(double(nx - 1), double(p.x - win.minX) / h)));
+            cy = int(max(0.0, min(double(ny - 1), double(p.y - win.minY) / h)));
+        };
+        std::vector<unsigned char> freeState(size_t(nx) * ny, 0);
+        auto isFree = [&](int cx, int cy) -> bool {
+            unsigned char& st = freeState[size_t(cy) * nx + cx];
+            if (st) {
+                return st == 1;
+            }
+            const Point64 c = centre(cx, cy);
+            bool f;
+            if (DistanceSqrd(c, startPoint) <= offSq || DistanceSqrd(c, endPoint) <= offSq) {
+                f = true;
+            }
+            else if (er.paths.empty()) {
+                f = false;
+            }
+            else {
+                Path64 probe;
+                probe.push_back(c);
+                f = ProbeClear(probe, clearedArea, clearance + 1);
+            }
+            st = f ? 1 : 2;
+            return f;
+        };
+        std::vector<std::pair<int, int>> blockedEdges;
+        auto edgeBlocked = [&](int a, int b) {
+            for (const auto& e : blockedEdges) {
+                if ((e.first == a && e.second == b) || (e.first == b && e.second == a)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        int sx, sy, gx, gy;
+        cellOf(startPoint, sx, sy);
+        cellOf(endPoint, gx, gy);
+        const int startIdx = sy * nx + sx, goalIdx = gy * nx + gx;
+        auto hfun = [&](int idx) {
+            const double dx = double((idx % nx) - gx) * h, dy = double((idx / nx) - gy) * h;
+            return sqrt(dx * dx + dy * dy);
+        };
+        static const int DX[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+        static const int DY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+        const double diag = h * sqrt(2.0);
+        std::vector<Point64> pts;
+        long expanded = 0;
+        bool found = false;
+        for (int repair = 0; repair < 16 && !found; repair++) {
+            std::vector<double> gcost(size_t(nx) * ny, __DBL_MAX__);
+            std::vector<int> parent(size_t(nx) * ny, -1);
+            using QE = std::pair<double, int>;
+            std::priority_queue<QE, std::vector<QE>, std::greater<QE>> open;
+            gcost[startIdx] = 0;
+            open.push({hfun(startIdx), startIdx});
+            bool reached = false;
+            while (!open.empty()) {
+                const QE top = open.top();
+                open.pop();
+                const int idx = top.second;
+                if (top.first > gcost[idx] + hfun(idx) + 1e-6) {
+                    continue;  // stale entry
+                }
+                if (idx == goalIdx) {
+                    reached = true;
+                    break;
+                }
+                if (++expanded > budget) {
+                    break;
+                }
+                adaptive_trace::workUnits++;
+                adaptive_trace::scanIters++;
+                const int cx = idx % nx, cy = idx / nx;
+                for (int k = 0; k < 8; k++) {
+                    const int ncx = cx + DX[k], ncy = cy + DY[k];
+                    if (ncx < 0 || ncy < 0 || ncx >= nx || ncy >= ny || !isFree(ncx, ncy)) {
+                        continue;
+                    }
+                    const int nidx = ncy * nx + ncx;
+                    const double ng = gcost[idx] + (k >= 4 ? diag : h);
+                    if (ng + hfun(nidx) > maxLen || ng >= gcost[nidx]) {
+                        continue;
+                    }
+                    if (!blockedEdges.empty() && edgeBlocked(idx, nidx)) {
+                        continue;
+                    }
+                    gcost[nidx] = ng;
+                    parent[nidx] = idx;
+                    open.push({ng + hfun(nidx), nidx});
+                }
+            }
+            if (!reached) {
+                break;
+            }
+            std::vector<int> cellPath;
+            for (int i = goalIdx; i != -1; i = parent[i]) {
+                cellPath.push_back(i);
+            }
+            std::reverse(cellPath.begin(), cellPath.end());
+            pts.clear();
+            for (int i : cellPath) {
+                pts.push_back(centre(i % nx, i / nx));
+            }
+            pts.front() = startPoint;
+            pts.back() = endPoint;
+            bool valid = true;
+            for (size_t k = 1; k < pts.size(); k++) {
+                if (!segmentClear(pts[k - 1], pts[k])) {
+                    blockedEdges.emplace_back(cellPath[k - 1], cellPath[k]);
+                    valid = false;
+                    break;
+                }
+            }
+            found = valid;
+        }
+        if (!found) {
+            continue;
+        }
+        // string pulling: farthest point reachable by a clear straight segment
+        Path64 pulled;
+        pulled.push_back(startPoint);
+        const size_t n = pts.size();
+        size_t i = 0;
+        while (i + 1 < n) {
+            size_t j = i + 1, step = 1;
+            while (j + step <= n - 1 && segmentClear(pts[i], pts[j + step])) {
+                j += step;
+                step *= 2;
+            }
+            size_t lo = j, hi = min(j + step, n - 1);
+            while (hi - lo > 1) {
+                const size_t m = (lo + hi) / 2;
+                if (segmentClear(pts[i], pts[m])) {
+                    lo = m;
+                }
+                else {
+                    hi = m;
+                }
+            }
+            pulled.push_back(pts[lo]);
+            i = lo;
+        }
+        double len = 0;
+        for (size_t k = 1; k < pulled.size(); k++) {
+            len += sqrt(DistanceSqrd(pulled[k - 1], pulled[k]));
+        }
+        if (len > maxLen) {
+            continue;
+        }
+        output = pulled;
+        gridTrace.ok = true;
+        return true;
+    }
+    return false;
+}
+
 bool Adaptive2d::MakeLeadPath(
     bool leadIn,
     const Point64& startPoint,
@@ -2767,26 +4004,99 @@ bool Adaptive2d::MakeLeadPath(
 {
     output.push_back(startPoint);
     double stepSize = min(MIN_STEP_CLIPPER * 8, 0.2 * stepOverScaled + 1);
+    const double offsetDist = toolRadiusScaled + stepSize;
 
     // make a copy of clearedArea to update as the path progresses (for lead out only)
     ClearedArea clearedArea(toolRadiusScaled);
-    clearedArea.SetClearedPaths(clearedAreaOriginal.GetCleared());
+    const bool local = adaptive_trace::useWindow();
+    BoundBox window;
+    auto reachFor = [&](double beaconDist) {
+        return max(beaconDist * 2, stepSize * 10) + stepSize;
+    };
+    auto exactZone = [&]() {  // zone in which the offset polygon of the window is exact
+        BoundBox z = window;
+        z.Expand(-int64_t(offsetDist + 4 * MIN_STEP_CLIPPER));
+        return z;
+    };
+    auto setWindow = [&](double reach) {
+        window = BoundBox(startPoint);
+        window.AddPoint(beaconPoint);
+        window.Expand(
+            int64_t(reach + 2 * toolRadiusScaled + 2 * stepSize + offsetDist + 16 * MIN_STEP_CLIPPER)
+        );
+        Paths64 localCleared;
+        ClipPathsToBox(clearedAreaOriginal.GetCleared(), window, localCleared);
+        clearedArea.SetClearedPaths(localCleared);
+    };
+    if (local) {
+        setWindow(reachFor(sqrt(DistanceSqrd(startPoint, beaconPoint))));
+    }
+    else {
+        clearedArea.SetClearedPaths(clearedAreaOriginal.GetCleared());
+    }
 
     // compute acceptable tool end locations
-    Paths64 cleared = OffsetPaths(clearedArea.GetCleared(), -(toolRadiusScaled + stepSize));
+    Paths64 cleared = OffsetPaths(clearedArea.GetCleared(), -offsetDist);
 
     // move the beacon to an acceptable location if necessary
-    if (cleared.size() == 0) {
+    if (cleared.size() == 0 && !local) {
         return false;
     }
 
-    if (getPathNestingLevel(Path64 {beaconPoint}, cleared) % 2 == 0) {
+    if (cleared.size() == 0 || getPathNestingLevel(Path64 {beaconPoint}, cleared) % 2 == 0) {
         Point64 clp;  // to store closest point
         size_t clpPathIndex;
         size_t clpSegmentIndex;
         double clpParameter;
-        DistancePointToPathsSqrd(cleared, beaconPoint, clp, clpPathIndex, clpSegmentIndex, clpParameter);
+        bool useGlobal = !local;
+        if (local) {
+            double dsq = cleared.empty()
+                ? __DBL_MAX__
+                : DistancePointToPathsSqrd(
+                      cleared,
+                      beaconPoint,
+                      clp,
+                      clpPathIndex,
+                      clpSegmentIndex,
+                      clpParameter
+                  );
+            if (dsq == __DBL_MAX__) {
+                useGlobal = true;
+            }
+            else {
+                BoundBox disc(beaconPoint);
+                disc.Expand(int64_t(sqrt(dsq)) + 1);
+                useGlobal = !exactZone().Contains(disc);
+            }
+        }
+        if (useGlobal) {
+            Paths64 clearedGlobal = OffsetPaths(clearedAreaOriginal.GetCleared(), -offsetDist);
+            if (clearedGlobal.size() == 0) {
+                return false;
+            }
+            DistancePointToPathsSqrd(
+                clearedGlobal,
+                beaconPoint,
+                clp,
+                clpPathIndex,
+                clpSegmentIndex,
+                clpParameter
+            );
+        }
         beaconPoint = clp;
+        if (local) {
+            // the beacon moved: make sure the window still covers the (possibly larger) reach
+            const double reach = reachFor(sqrt(DistanceSqrd(startPoint, beaconPoint)));
+            BoundBox need(startPoint);
+            need.AddPoint(beaconPoint);
+            need.Expand(
+                int64_t(reach + 2 * toolRadiusScaled + 2 * stepSize + offsetDist + 8 * MIN_STEP_CLIPPER)
+            );
+            if (!window.Contains(need)) {
+                setWindow(reach);
+            }
+            cleared = OffsetPaths(clearedArea.GetCleared(), -offsetDist);
+        }
     }
 
     Point64 currentPoint = startPoint;
@@ -3138,9 +4448,13 @@ std::optional<std::pair<Point64, PointD>> Adaptive2d::AppendToolPath(
 
 void Adaptive2d::CheckReportProgress(TPaths& progressPaths, bool force)
 {
-    if (!force && (clock() - lastProgressTime < PROGRESS_TICKS)) {
+    // wall-clock interval: clock() measures process CPU time, which with regions running on
+    // many threads advanced ~20x faster than real time and flooded the GUI with callbacks
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - lastProgressWall < std::chrono::milliseconds(100)) {
         return;  // not yet
     }
+    lastProgressWall = now;
     lastProgressTime = clock();
     if (progressPaths.empty()) {
         return;
@@ -3312,6 +4626,14 @@ void Adaptive2d::ProcessPolyNode(
     Perf_ProcessPolyNode.Start();
     current_region++;
     cout << "** Processing region: " << current_region << endl;
+    const double regionT0 = adaptive_trace::cpu();
+    adaptive_trace::EngageStats engageStats;
+    ATRACE(
+        "region " << current_region << " start: boundVerts=" << adaptive_trace::verts(boundPaths)
+                  << " toolBoundVerts=" << adaptive_trace::verts(toolBoundPaths)
+                  << " finishingVerts=" << adaptive_trace::verts(finishingPaths)
+                  << " initialClearedVerts=" << adaptive_trace::verts(initialClearedPaths)
+    );
 
     // node paths are already constrained to tool boundary path for adaptive path before finishing
     // pass
@@ -3330,6 +4652,32 @@ void Adaptive2d::ProcessPolyNode(
     Paths64 tbpMinus = OffsetPaths(toolBoundPaths, -ceil(2 * std::numbers::sqrt2));
     tbpMinus = SimplifyPaths(tbpMinus, CLEAN_POLYGONS_TOLERANCE);
     tbpMinus = Union(tbpMinus, FillRule::EvenOdd);
+
+    // tbpMinus never changes inside a region, so the engage search's box clips of it are
+    // cached and reused: consecutive searches sit near each other, and re-clipping the
+    // region's whole outline every time would cost as much as the query it serves.
+    struct
+    {
+        BoundBox box;
+        Paths64 paths;
+        bool valid = false;
+    } tbpWindow;
+    const auto boundWindowFor = [&](const BoundBox& query) -> const Paths64& {
+        if (tbpWindow.valid && tbpWindow.box.Contains(query)) {
+            return tbpWindow.paths;
+        }
+        tbpWindow.box = query;
+        tbpWindow.box.Expand(max(query.maxX - query.minX, query.maxY - query.minY));
+        ClipPathsToBox(tbpMinus, tbpWindow.box, tbpWindow.paths);
+        tbpWindow.valid = true;
+        adaptive_trace::egBoundClips++;
+        return tbpWindow.paths;
+    };
+
+    // Half-extent of the engage-point search box (see _getEngagePoint).
+    const int64_t engageRMin = adaptive_trace::engageR0() * int64_t(toolRadiusScaled);
+    const int64_t engageRCap = adaptive_trace::engageRMax() * int64_t(toolRadiusScaled);
+    int64_t engageWindowRadius = engageRMin;
 
     AddPathsToProgress(progressPaths, toolBoundPaths, MotionType::mtLinkClear);
 
@@ -3672,21 +5020,36 @@ void Adaptive2d::ProcessPolyNode(
             return std::optional<PointD> {bestDir->first};
         }
         else if (allZero) {
-            Paths64 clearedArea = cleared.GetCleared();
+            // Deliberately still a whole-polygon query: it is a linear scan of the boundary,
+            // not a Clipper operation, and it needs the identity of the ring nearest the tool,
+            // which a windowed copy of the polygon destroys.
+            const bool azT = adaptive_trace::enabled();
+            const double az0 = azT ? adaptive_trace::cpu() : 0.0;
+            adaptive_trace::egAllZero++;
+            const Paths64& clearedArea = cleared.GetCleared();
+            std::optional<PointD> res;
             if (DistancePointToPathsSqrd(clearedArea, toolPos, clp, clpPathIndex, clpSegmentIndex, clpParameter)
                 < toolRadiusScaled * toolRadiusScaled) {
                 Point64 p2 = Compute2DPolygonCentroid(clearedArea[clpPathIndex]);
-                return std::optional<PointD> {DirectionV(toolPos, p2)};
+                res = DirectionV(toolPos, p2);
+                adaptive_trace::egAllZeroHit++;
             }
-            return std::optional<PointD> {};
+            if (azT) {
+                adaptive_trace::addAtomic(adaptive_trace::egAllZeroTime, adaptive_trace::cpu() - az0);
+            }
+            return res;
         }
         else {
             return std::optional<PointD> {};
         }
     };
 
+    // Engage-point search, windowed around prevPos and grown until provably global.
     const auto _getEngagePoint = [&](const std::optional<Point64>& prevPos,
                                      long engagementProtrusion) {
+        const bool trace = adaptive_trace::enabled();
+        adaptive_trace::egCalls++;
+
         // engagePoint, engageDir, heuristicCost
         std::vector<std::tuple<Point64, PointD, double>> engagePoints;
 
@@ -3697,146 +5060,258 @@ void Adaptive2d::ProcessPolyNode(
             );
         };
 
-        Paths64 clearedArea = cleared.GetCleared();
+        const Paths64& clearedFull = cleared.GetCleared();
 
-        // offset inward to find places the tool can start
-        long engageBuffer = 2;  // smooths out the integer rounding in the two offsets, +toolRadius
-                                // and -toolRadius
-        Paths64 preEngage = OffsetPaths(clearedArea, -(toolRadiusScaled + engageBuffer));
+        long engageBuffer = 2;  // smooths out the integer rounding in the two offsets
+        const int64_t r1 = int64_t(toolRadiusScaled) + int64_t(engageBuffer);
+        const int64_t r2 = int64_t(engageBuffer) + int64_t(engagementProtrusion);
+        const int64_t margin = r1 + r2 + 16;
 
-        // offset outward to find places that would protrude outside the cleared area
-        Paths64 engagePaths = OffsetPaths(preEngage, engageBuffer + engagementProtrusion);
-
-        // clip engage candidates with tool bounds
-        for (Path64& engagePath : engagePaths) {
-            // rotate the closed path so it starts with the closest point
-            // this is useful because if the path does not get clipped, any point on
-            // the path is a valid start location (not just the first) but we want to
-            // test against the closest one
-            Path64 rotated;
-            if (!prevPos) {
-                rotated = engagePath;
-            }
-            else {
-                int iClosest = 0;
-                double dsqClosest = __DBL_MAX__;
-                for (size_t i = 0; i < engagePath.size(); i++) {
-                    double dsq = DistanceSqrd(*prevPos, engagePath[i]);
-                    if (dsq < dsqClosest) {
-                        dsqClosest = dsq;
-                        iClosest = i;
-                    }
+        BoundBox clearedBB;
+        bool haveClearedBB = false;
+        for (const Path64& p : clearedFull) {
+            for (const Point64& pt : p) {
+                if (!haveClearedBB) {
+                    clearedBB.SetFirstPoint(pt);
+                    haveClearedBB = true;
                 }
-
-                for (size_t i = 0; i < engagePath.size(); i++) {
-                    rotated.push_back(engagePath[(i + iClosest) % engagePath.size()]);
-                }
-            }
-
-            // clip with tbpMinus instead of toolBoundPaths to ensure that all
-            // resulting points are inside toolBoundPaths, and not rounded to an
-            // integer coordinate outside of it
-            Paths64 openPaths = PathIntersectArea(rotated, tbpMinus);
-
-            for (Path64& open : openPaths) {
-                bool added = false;
-                double dToGo = 0;  // first step is 0 -- start point
-                size_t seg = 0;
-                double segD = 0;
-                while (!added && seg < open.size() - 1) {
-                    // step to next point
-                    Point64 p;
-                    PointD segDir;
-                    do {
-                        Point64 p1 = open[seg];
-                        Point64 p2 = open[seg + 1];
-                        double segLen = sqrt(DistanceSqrd(p1, p2));
-                        segDir = PointD {(p2.x - p1.x) / segLen, (p2.y - p1.y) / segLen};
-                        if (segLen - segD > dToGo) {
-                            // interpolate current segment
-                            segD += dToGo;
-                            dToGo = 0;
-                            double interp = segD / segLen;
-                            p = Point64 {
-                                (long long)(p2.x * interp + p1.x * (1 - interp)),
-                                (long long)(p2.y * interp + p1.y * (1 - interp))
-                            };
-                        }
-                        else {
-                            dToGo -= segLen - segD;
-                            segD = 0;
-                            seg++;
-                            p = p2;  // ensures that we try the endpoint too
-                        }
-                    } while (dToGo > 0 && seg < open.size() - 1);
-
-                    // Attempt to add the point
-                    const auto toolDir = initToolDir(p, segDir);
-                    if (toolDir) {
-                        addEngagePoint(p, *toolDir);
-                        added = true;
-                    }
-
-                    dToGo = MIN_STEP_CLIPPER;  // all subsequent steps are MIN_STEP_CLIPPER
+                else {
+                    clearedBB.AddPoint(pt);
                 }
             }
         }
-
-        // sort engagePoints based on connection cost
-        std::sort(
-            engagePoints.begin(),
-            engagePoints.end(),
-            [](std::tuple<Point64, PointD, double> aa, std::tuple<Point64, PointD, double> bb) {
-                return std::get<double>(aa) < std::get<double>(bb);
-            }
-        );
 
         double bestCost = __DBL_MAX__;
         TPaths bestLink;
         Point64 bestPos;
         PointD bestDir;
 
-        for (const auto& ep : engagePoints) {
-            if (std::get<double>(ep) < bestCost) {
-                std::optional<TPaths> link = FindLinkPath(
-                    prevPos,
-                    std::get<Point64>(ep),
-                    std::get<PointD>(ep),
-                    cleared,
-                    toolBoundPaths,
-                    output
-                );
-                if (!link) {
-                    continue;
-                }
+        Paths64 windowedCleared;
+        int64_t R = engageWindowRadius;
+        int level = 0;
+        for (;; level++) {
+            // Safety valve: after any pass that removed no material, revert to the global search.
+            bool global = !prevPos || !adaptive_trace::localEngage() || !haveClearedBB
+                || bad_engage_count > 0;
+            if (bad_engage_count > 0 && level == 0) {
+                adaptive_trace::egForcedGlobal++;
+            }
+            BoundBox window;
+            if (!global) {
+                window = BoundBox(*prevPos, R + margin);
+                global = window.Contains(clearedBB);
+            }
+            adaptive_trace::egLevels++;
 
-                double cost_mm = 0;
-                std::optional<DPoint> prev = prevPos
-                    ? std::optional<DPoint> {{prevPos->x / (double)scaleFactor, prevPos->y / (double)scaleFactor}}
-                    : std::optional<DPoint> {};
-                for (TPath tp : *link) {
-                    if (tp.first == MotionType::mtLinkNotClear) {
-                        cost_mm += 10000;  // prioritize links that don't require retraction
-                    }
-                    for (size_t i = 0; i < tp.second.size(); i++) {
-                        DPoint cur = tp.second[i];
-                        if (prev) {
-                            double dx = cur.first - prev->first;
-                            double dy = cur.second - prev->second;
-                            double dist = sqrt(dx * dx + dy * dy);
-                            cost_mm += dist;
-                        }
-                        prev = {cur};
-                    }
-                }
-
-                if (cost_mm < bestCost) {
-                    bestCost = cost_mm;
-                    bestLink = *link;
-                    bestPos = std::get<Point64>(ep);
-                    bestDir = std::get<PointD>(ep);
+            const Paths64* srcCleared = &clearedFull;
+            const Paths64* srcBound = &tbpMinus;
+            BoundBox accept;
+            bool haveAccept = false;
+            if (!global) {
+                const double c0 = trace ? adaptive_trace::cpu() : 0.0;
+                ClipPathsToBox(clearedFull, window, windowedCleared);
+                srcCleared = &windowedCleared;
+                accept = BoundBox(*prevPos, R);
+                haveAccept = true;
+                srcBound = &boundWindowFor(accept);
+                if (trace) {
+                    adaptive_trace::addAtomic(adaptive_trace::egClipTime, adaptive_trace::cpu() - c0);
                 }
             }
+
+            engagePoints.clear();
+            Paths64 engagePaths;
+            {
+                const double o0 = trace ? adaptive_trace::cpu() : 0.0;
+                if (trace) {
+                    adaptive_trace::egOffsetVerts += long(adaptive_trace::verts(*srcCleared));
+                }
+                // offset inward to find places the tool can start
+                Paths64 preEngage = OffsetPaths(*srcCleared, -double(r1));
+                // offset outward to find places that would protrude outside the cleared area
+                engagePaths = OffsetPaths(preEngage, double(r2));
+                if (trace) {
+                    adaptive_trace::addAtomic(
+                        adaptive_trace::egOffsetTime,
+                        adaptive_trace::cpu() - o0
+                    );
+                }
+            }
+
+            const double w0 = trace ? adaptive_trace::cpu() : 0.0;
+            // clip engage candidates with tool bounds
+            for (Path64& engagePath : engagePaths) {
+                Path64 rotated;
+                if (!prevPos) {
+                    rotated = engagePath;
+                }
+                else {
+                    size_t iClosest = 0;
+                    double dsqClosest = __DBL_MAX__;
+                    for (size_t i = 0; i < engagePath.size(); i++) {
+                        double dsq = DistanceSqrd(*prevPos, engagePath[i]);
+                        if (dsq < dsqClosest) {
+                            dsqClosest = dsq;
+                            iClosest = i;
+                        }
+                    }
+
+                    for (size_t i = 0; i < engagePath.size(); i++) {
+                        rotated.push_back(engagePath[(i + iClosest) % engagePath.size()]);
+                    }
+                }
+
+                // clip with tbpMinus instead of toolBoundPaths to ensure that all
+                // resulting points are inside toolBoundPaths, and not rounded to an
+                // integer coordinate outside of it
+                Paths64 openPaths = PathIntersectArea(rotated, *srcBound);
+
+                for (Path64& open : openPaths) {
+                    bool added = false;
+                    double dToGo = 0;  // first step is 0 -- start point
+                    size_t seg = 0;
+                    double segD = 0;
+                    while (!added && seg < open.size() - 1) {
+                        // step to next point
+                        Point64 p;
+                        PointD segDir;
+                        do {
+                            Point64 p1 = open[seg];
+                            Point64 p2 = open[seg + 1];
+                            double segLen = sqrt(DistanceSqrd(p1, p2));
+                            segDir = PointD {(p2.x - p1.x) / segLen, (p2.y - p1.y) / segLen};
+                            if (segLen - segD > dToGo) {
+                                // interpolate current segment
+                                segD += dToGo;
+                                dToGo = 0;
+                                double interp = segD / segLen;
+                                p = Point64 {
+                                    (long long)(p2.x * interp + p1.x * (1 - interp)),
+                                    (long long)(p2.y * interp + p1.y * (1 - interp))
+                                };
+                            }
+                            else {
+                                dToGo -= segLen - segD;
+                                segD = 0;
+                                seg++;
+                                p = p2;  // ensures that we try the endpoint too
+                            }
+                        } while (dToGo > 0 && seg < open.size() - 1);
+
+                        // Outside the acceptance box the windowed offsets are not global;
+                        // reject the piece and let the cost test enlarge the box if needed.
+                        if (haveAccept
+                            && (p.x < accept.minX || p.x > accept.maxX || p.y < accept.minY
+                                || p.y > accept.maxY)) {
+                            added = true;
+                            break;
+                        }
+                        const auto toolDir = initToolDir(p, segDir);
+                        if (toolDir) {
+                            addEngagePoint(p, *toolDir);
+                            added = true;
+                        }
+
+                        dToGo = MIN_STEP_CLIPPER;  // all subsequent steps are MIN_STEP_CLIPPER
+                    }
+                }
+            }
+            if (trace) {
+                adaptive_trace::addAtomic(adaptive_trace::egWalkTime, adaptive_trace::cpu() - w0);
+                adaptive_trace::egCandidates += long(engagePoints.size());
+            }
+
+            // sort engagePoints based on connection cost
+            std::sort(
+                engagePoints.begin(),
+                engagePoints.end(),
+                [](std::tuple<Point64, PointD, double> aa, std::tuple<Point64, PointD, double> bb) {
+                    return std::get<double>(aa) < std::get<double>(bb);
+                }
+            );
+
+            const double l0 = trace ? adaptive_trace::cpu() : 0.0;
+            for (const auto& ep : engagePoints) {
+                if (std::get<double>(ep) < bestCost) {
+                    std::optional<TPaths> link = FindLinkPath(
+                        prevPos,
+                        std::get<Point64>(ep),
+                        std::get<PointD>(ep),
+                        cleared,
+                        toolBoundPaths,
+                        output
+                    );
+                    if (!link) {
+                        continue;
+                    }
+
+                    double cost_mm = 0;
+                    std::optional<DPoint> prev = prevPos
+                        ? std::optional<DPoint> {
+                              {prevPos->x / (double)scaleFactor, prevPos->y / (double)scaleFactor}
+                          }
+                        : std::optional<DPoint> {};
+                    for (TPath tp : *link) {
+                        if (tp.first == MotionType::mtLinkNotClear) {
+                            cost_mm += 10000;  // prioritize links that don't require retraction
+                        }
+                        for (size_t i = 0; i < tp.second.size(); i++) {
+                            DPoint cur = tp.second[i];
+                            if (prev) {
+                                double dx = cur.first - prev->first;
+                                double dy = cur.second - prev->second;
+                                double dist = sqrt(dx * dx + dy * dy);
+                                cost_mm += dist;
+                            }
+                            prev = {cur};
+                        }
+                    }
+
+                    if (cost_mm < bestCost) {
+                        bestCost = cost_mm;
+                        bestLink = *link;
+                        bestPos = std::get<Point64>(ep);
+                        bestDir = std::get<PointD>(ep);
+                    }
+                }
+            }
+            if (trace) {
+                adaptive_trace::addAtomic(adaptive_trace::egLinkTime, adaptive_trace::cpu() - l0);
+            }
+
+            if (global) {
+                adaptive_trace::egGlobal++;
+                break;
+            }
+            if (bestCost < __DBL_MAX__ && bestCost * scaleFactor <= double(R)) {
+                break;
+            }
+            if (bestCost < __DBL_MAX__) {
+                adaptive_trace::egEscCost++;
+            }
+            else {
+                adaptive_trace::egEscNone++;
+            }
+            R *= 2;
+        }
+        adaptive_trace::egLevelHist[level < 15 ? level : 15]++;
+        if (bestCost < __DBL_MAX__ && adaptive_trace::engageAdapt()) {
+            const double want2 = 4.0 * bestCost * scaleFactor;
+            const int64_t want = want2 >= double(engageRCap) ? engageRCap
+                                                             : max(engageRMin, int64_t(want2));
+            engageWindowRadius = max(want, engageWindowRadius - engageWindowRadius / 16);
+            adaptive_trace::egRadiusRadii.store(
+                double(engageWindowRadius) / double(toolRadiusScaled),
+                std::memory_order_relaxed
+            );
+        }
+        if (bestCost < __DBL_MAX__ && toolRadiusScaled > 0) {
+            const double radii = bestCost * scaleFactor / double(toolRadiusScaled);
+            int b = 0;
+            while (b < 15 && radii >= double(1 << b)) {
+                b++;
+            }
+            adaptive_trace::egCostHist[b]++;
         }
 
         if (bestCost < __DBL_MAX__) {
@@ -3979,6 +5454,50 @@ void Adaptive2d::ProcessPolyNode(
             }
 
             total_points++;
+            if (adaptive_trace::enabled()
+                && adaptive_trace::cpu() - adaptive_trace::lastHeartbeat.load() > 5.0) {
+                adaptive_trace::lastHeartbeat.store(adaptive_trace::cpu(), std::memory_order_relaxed);
+                double clearedA = 0, boundA = 0;
+                {
+                    Paths64 inside = Intersect(cleared.GetCleared(), boundPaths, FillRule::EvenOdd);
+                    for (const auto& cp : inside) {
+                        clearedA += Area(cp);
+                    }
+                    for (const auto& bp : boundPaths) {
+                        boundA += Area(bp);
+                    }
+                    clearedA = fabs(clearedA);
+                    boundA = fabs(boundA);
+                }
+                ATRACE(
+                    "  region " << current_region << " pass=" << pass << " point=" << point_index
+                                << " totalPoints=" << total_points
+                                << " clearedVerts=" << adaptive_trace::verts(cleared.GetCleared())
+                                << " clearedPerim_mm=" << std::setprecision(1)
+                                << (adaptive_trace::perim(cleared.GetCleared()) / scaleFactor)
+                                << " clearedFrac=" << std::setprecision(4)
+                                << (boundA > 0 ? clearedA / boundA : 0.0) << std::setprecision(2)
+                                << " resolveCalls=" << adaptive_trace::resolveCalls.load()
+                                << " resolveTime=" << adaptive_trace::resolveTime.load()
+                                << "s isClearCalls=" << adaptive_trace::isClearCalls.load()
+                                << " isClearTime=" << adaptive_trace::isClearTime.load()
+                                << "s windowRecomputes=" << adaptive_trace::windowRecomputes.load()
+                                << " windowTime=" << adaptive_trace::windowTime.load()
+                                << "s fastProbes=" << adaptive_trace::fastProbes.load()
+                                << " erosions=" << adaptive_trace::erosions.load()
+                                << " erosionTime=" << adaptive_trace::erosionTime.load()
+                                << "s regionElapsed=" << (adaptive_trace::cpu() - regionT0) << "s"
+                );
+                ATRACE("  engage " << adaptive_trace::egSummary());
+                Perf_PointIterations.PrintTotals();
+                Perf_CalcCutAreaCirc.PrintTotals();
+                Perf_ExpandCleared.PrintTotals();
+                Perf_NextEngagePoint.PrintTotals();
+                Perf_AppendToolPath.PrintTotals();
+                Perf_IsAllowedToCutTrough.PrintTotals();
+                Perf_DistanceToBoundary.PrintTotals();
+                std::cout << std::endl;
+            }
             AverageDirection(gyro, toolDir);
 
             const auto itResult = iterateNextStep(toolPos, toolDir, true);
@@ -3988,6 +5507,9 @@ void Adaptive2d::ProcessPolyNode(
             }
 
             if (!itResult.failed) {  // cut is ok - record it
+                if (optimalCutAreaPD > 0 && stepScaled > 0) {
+                    engageStats.add(itResult.area / (double(stepScaled) * optimalCutAreaPD));
+                }
                 if (itResult.iterationAngle) {
                     angleHistory.push_back(*itResult.iterationAngle);
                     if (angleHistory.size() > ANGLE_HISTORY_POINTS) {
@@ -4101,6 +5623,15 @@ void Adaptive2d::ProcessPolyNode(
             };
             if (remaining.empty()) {
                 cout << "All cleared." << endl;
+                ATRACE(
+                    "region " << current_region << " passes=" << pass
+                              << " clearedVerts=" << adaptive_trace::verts(cleared.GetCleared())
+                              << " regionElapsed=" << (adaptive_trace::cpu() - regionT0)
+                              << "s resolveCalls=" << adaptive_trace::resolveCalls.load()
+                              << " resolveTime=" << adaptive_trace::resolveTime.load()
+                              << "s isClearTime=" << adaptive_trace::isClearTime.load() << "s"
+                );
+                ATRACE("  engage " << adaptive_trace::egSummary());
                 break;
             }
 
@@ -4203,7 +5734,27 @@ void Adaptive2d::ProcessPolyNode(
         // Create offset version of stock boundary to check if finishing passes are within tool radius
         Paths64 stockExpandedPaths = OffsetPaths(stockInputPaths, toolRadiusScaled);
 
+        int finishingPassCount = 0;
+        ATRACE(
+            "region " << current_region << " finishing start: closed=" << closedFinishingPaths.size()
+                      << " open=" << openFinishingPaths.size()
+                      << " clearedVerts=" << adaptive_trace::verts(cleared.GetCleared())
+        );
         while (!stopProcessing && (!closedFinishingPaths.empty() || !openFinishingPaths.empty())) {
+            finishingPassCount++;
+            const double finT0 = adaptive_trace::cpu();
+            struct FinTrace
+            {
+                double t0;
+                int* n;
+                ~FinTrace()
+                {
+                    const double dt = adaptive_trace::cpu() - t0;
+                    if (dt > 0.2) {
+                        ATRACE("  finishing pass #" << *n << " took " << dt << "s");
+                    }
+                }
+            } finTrace {finT0, &finishingPassCount};
             Path64 finShiftedPath;
             bool isClosedPath = PopNextFinishingPass(
                 closedFinishingPaths,
@@ -4296,9 +5847,43 @@ void Adaptive2d::ProcessPolyNode(
             }
         }
 
+        ATRACE(
+            "region " << current_region << " finishing done: passes=" << finishingPassCount
+                      << " regionElapsed=" << (adaptive_trace::cpu() - regionT0) << "s"
+        );
         Path64 returnPath = {toolPos, entryPoint};
         output.ReturnMotionType = IsClearPath(returnPath, cleared) ? MotionType::mtLinkClear
                                                                    : MotionType::mtLinkNotClear;
+        {
+            double clearedAreaScaled = 0;
+            for (const auto& cp : cleared.GetCleared()) {
+                clearedAreaScaled += Area(cp);
+            }
+            const auto& e = engageStats;
+            ATRACE(
+                "region " << current_region << " end: regionElapsed="
+                          << (adaptive_trace::cpu() - regionT0) << "s clearedArea_mm2="
+                          << std::setprecision(4)
+                          << (fabs(clearedAreaScaled) / (scaleFactor * scaleFactor))
+                          << " clearedVerts=" << adaptive_trace::verts(cleared.GetCleared())
+                          << " engage n=" << e.n << " mean=" << (e.n ? e.sum / double(e.n) : 0.0)
+                          << " rms=" << (e.n ? sqrt(e.sumsq / double(e.n)) : 0.0)
+                          << " min=" << (e.n ? e.mn : 0.0) << " max=" << e.mx
+                          << " overCut=" << over_cut_count << std::setprecision(2)
+            );
+            if (const char* dp = adaptive_trace::dumpClearedPath()) {
+                std::ofstream f(dp, std::ios::app);
+                f << "REGION " << current_region << " scale " << std::setprecision(17)
+                  << scaleFactor << "\n";
+                for (const auto& cp : cleared.GetCleared()) {
+                    f << "P " << cp.size() << "\n";
+                    for (const auto& pt : cp) {
+                        f << pt.x << " " << pt.y << "\n";
+                    }
+                }
+                f << "END\n";
+            }
+        }
     }
 
     // dump performance results
