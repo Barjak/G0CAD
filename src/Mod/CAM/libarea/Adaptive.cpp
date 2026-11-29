@@ -42,6 +42,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 // ---- lightweight tracing, enabled with ADAPTIVE_TRACE=1 in the environment ----
 namespace adaptive_trace
@@ -1110,32 +1112,152 @@ bool PopNextFinishingPass(
 void DeduplicatePaths(const Paths64& inputs, Paths64& outputs)
 {
     outputs.clear();
+    if (inputs.empty()) {
+        return;
+    }
+
+    struct CellKey
+    {
+        int64_t x;
+        int64_t y;
+        bool operator==(const CellKey& o) const = default;
+    };
+    struct CellKeyHash
+    {
+        size_t operator()(const CellKey& k) const noexcept
+        {
+            uint64_t h1 = static_cast<uint64_t>(k.x) * 0x9e3779b97f4a7c15ULL;
+            uint64_t h2 = static_cast<uint64_t>(k.y) * 0xbf58476d1ce4e5b9ULL;
+            return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
+        }
+    };
+
+    const int64_t tol = std::max<int64_t>(
+        1,
+        static_cast<int64_t>(std::ceil(std::sqrt(SAME_POINT_TOL_SQRD_SCALED)))
+    );
+    auto floorDiv = [tol](int64_t a) -> int64_t {
+        int64_t q = a / tol;
+        int64_t r = a % tol;
+        if (r != 0 && r < 0) {
+            --q;
+        }
+        return q;
+    };
+
+    // Map quantized cell -> output path indices that have at least one vertex in that cell
+    std::unordered_map<CellKey, std::vector<size_t>, CellKeyHash> cellToPaths;
+    // Per output path: AABB + spatial hash of its vertices for O(1) point-existence queries
+    std::vector<BoundBox> outBoxes;
+    std::vector<std::unordered_map<CellKey, std::vector<Point64>, CellKeyHash>> outPointGrids;
+    outBoxes.reserve(inputs.size());
+    outPointGrids.reserve(inputs.size());
+
+    std::vector<uint32_t> candStamp;
+    candStamp.reserve(inputs.size());
+    uint32_t curStamp = 0;
+
     for (const auto& new_pth : inputs) {
+        if (new_pth.empty()) {
+            continue;
+        }
+
+        BoundBox newBox;
+        newBox.SetFirstPoint(new_pth.front());
+        for (size_t i = 1; i < new_pth.size(); ++i) {
+            newBox.AddPoint(new_pth[i]);
+        }
+
+        // Any old path covering all points of new_pth must cover new_pth.front() within tol,
+        // so it must appear in the 3x3 cell neighborhood of new_pth.front().
+        const Point64& firstPt = new_pth.front();
+        const int64_t fcx = floorDiv(firstPt.x);
+        const int64_t fcy = floorDiv(firstPt.y);
+
+        ++curStamp;
         bool duplicate = false;
-        // if all points of new path exist on some of the old paths, path is considered duplicate
-        for (const auto& old_pth : outputs) {
-            bool all_points_exists = true;
-            for (const auto pt1 : new_pth) {
-                bool pointExists = false;
-                for (const auto pt2 : old_pth) {
-                    if (DistanceSqrd(pt1, pt2) < SAME_POINT_TOL_SQRD_SCALED) {
-                        pointExists = true;
+
+        for (int64_t dx = -1; dx <= 1 && !duplicate; ++dx) {
+            for (int64_t dy = -1; dy <= 1 && !duplicate; ++dy) {
+                auto cellIt = cellToPaths.find(CellKey {fcx + dx, fcy + dy});
+                if (cellIt == cellToPaths.end()) {
+                    continue;
+                }
+                for (size_t oldIdx : cellIt->second) {
+                    if (candStamp[oldIdx] == curStamp) {
+                        continue;
+                    }
+                    candStamp[oldIdx] = curStamp;
+
+                    const BoundBox& oldBox = outBoxes[oldIdx];
+                    if (newBox.minX < oldBox.minX - tol || newBox.maxX > oldBox.maxX + tol
+                        || newBox.minY < oldBox.minY - tol || newBox.maxY > oldBox.maxY + tol) {
+                        continue;
+                    }
+
+                    const auto& ptGrid = outPointGrids[oldIdx];
+                    bool all_points_exist = true;
+                    for (const auto& pt1 : new_pth) {
+                        const int64_t cx = floorDiv(pt1.x);
+                        const int64_t cy = floorDiv(pt1.y);
+                        bool pointExists = false;
+                        // Check center cell first (common exact-match fast path), then 8 neighbors
+                        auto checkCell = [&](int64_t qx, int64_t qy) -> bool {
+                            auto it = ptGrid.find(CellKey {qx, qy});
+                            if (it == ptGrid.end()) {
+                                return false;
+                            }
+                            for (const auto& pt2 : it->second) {
+                                if (DistanceSqrd(pt1, pt2) < SAME_POINT_TOL_SQRD_SCALED) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        };
+                        if (checkCell(cx, cy)) {
+                            pointExists = true;
+                        }
+                        else {
+                            for (int64_t ox = -1; ox <= 1 && !pointExists; ++ox) {
+                                for (int64_t oy = -1; oy <= 1 && !pointExists; ++oy) {
+                                    if (ox == 0 && oy == 0) {
+                                        continue;
+                                    }
+                                    if (checkCell(cx + ox, cy + oy)) {
+                                        pointExists = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!pointExists) {
+                            all_points_exist = false;
+                            break;
+                        }
+                    }
+                    if (all_points_exist) {
+                        duplicate = true;
                         break;
                     }
                 }
-                if (!pointExists) {
-                    all_points_exists = false;
-                    break;
-                }
-            }
-            if (all_points_exists) {
-                duplicate = true;
-                break;
             }
         }
 
-        if (!duplicate && !new_pth.empty()) {
+        if (!duplicate) {
+            const size_t outIdx = outputs.size();
             outputs.push_back(new_pth);
+            outBoxes.push_back(newBox);
+            candStamp.push_back(0);
+            outPointGrids.emplace_back();
+            auto& ptGrid = outPointGrids.back();
+            ptGrid.reserve(new_pth.size());
+            for (const auto& pt : new_pth) {
+                CellKey ck {floorDiv(pt.x), floorDiv(pt.y)};
+                auto& bucket = ptGrid[ck];
+                if (bucket.empty()) {
+                    cellToPaths[ck].push_back(outIdx);
+                }
+                bucket.push_back(pt);
+            }
         }
     }
 }
