@@ -1038,23 +1038,46 @@ def ExecuteModelAware(op, obj):
             depths = sorted(list(set(depths)), reverse=True)
             if obj.OrderCutsByRegion:
                 # Translate child ID numbers to an actual reference to the
-                # associated tuple
+                # associated tuple in O(R) instead of O(R^2)
+                tuple_by_id = {t[1]["id"]: t for t in alltuples}
+                order_by_id = {t[1]["id"]: idx for idx, t in enumerate(alltuples)}
                 for rdict in regionOps:
-                    rdict["childTuples"] = [t for t in alltuples if t[1]["id"] in rdict["children"]]
+                    child_ids = set(rdict["children"])
+                    rdict["childTuples"] = [
+                        tuple_by_id[cid]
+                        for cid in sorted(
+                            (cid for cid in child_ids if cid in order_by_id),
+                            key=order_by_id.__getitem__,
+                        )
+                    ]
 
-                # Helper function to recurse down children
+                # Helper function to recurse down children with O(1) visited check
+                seen_tuple_ids = set()
+
                 def addToCutList(tuples):
                     for k in tuples:
-                        if k in cutlist:
+                        kid = id(k)
+                        if kid in seen_tuple_ids:
                             continue
+                        seen_tuple_ids.add(kid)
                         cutlist.append(k)
                         addToCutList(k[1]["childTuples"])
 
                 addToCutList(alltuples)
             else:
+                out_by_depth = {}
+                for o in outsidePathArray2dDepthTuples:
+                    for d in o[0]:
+                        out_by_depth.setdefault(d, []).append(([d], o[1]))
+                in_by_depth = {}
+                for i in insidePathArray2dDepthTuples:
+                    for d in i[0]:
+                        in_by_depth.setdefault(d, []).append(([d], i[1]))
                 for d in depths:
-                    cutlist += [([d], o[1]) for o in outsidePathArray2dDepthTuples if d in o[0]]
-                    cutlist += [([d], i[1]) for i in insidePathArray2dDepthTuples if d in i[0]]
+                    if d in out_by_depth:
+                        cutlist.extend(out_by_depth[d])
+                    if d in in_by_depth:
+                        cutlist.extend(in_by_depth[d])
 
             # need to convert results to python object to be JSON serializable
             stepdown = max(obj.StepDown.Value, _ADAPTIVE_MIN_STEPDOWN)
@@ -1719,27 +1742,89 @@ def _getWorkingEdgesModelAware(op, obj):
         r["children"] = list()
         idnumber += 1
 
+    # Precompute depth bounds and 2D XY AABBs once per region to prune pairwise OCCT booleans
+    def _regionMeta(r):
+        shp = r["region"]
+        has_wires = bool(shp.Wires)
+        if has_wires:
+            bb = shp.BoundBox
+            bbox = (bb.XMin, bb.XMax, bb.YMin, bb.YMax)
+        else:
+            bbox = None
+        return (min(r["depths"]), max(r["depths"]), has_wires, bbox)
+
+    insideMeta = [_regionMeta(r) for r in insideRegions]
+    outsideMeta = [_regionMeta(r) for r in outsideRegions]
+
+    # Sort indices by depth for O(log R) depth-window lookup
+    import bisect
+
+    inByMaxD = sorted(range(len(insideRegions)), key=lambda idx: insideMeta[idx][1])
+    inMaxDKeys = [insideMeta[idx][1] for idx in inByMaxD]
+
+    outByMinD = sorted(range(len(outsideRegions)), key=lambda idx: outsideMeta[idx][0])
+    outMinDKeys = [outsideMeta[idx][0] for idx in outByMinD]
+
+    bbox_tol = 1e-3
+    step_down = depthParams.step_down
+
     # NOTE: Inside and outside regions are inverses of each other
     # NOTE: Outside regions can't have parents
-    for rx in insideRegions:
-        for ry in [k for k in insideRegions if k != rx]:
-            dist = min(rx["depths"]) - max(ry["depths"])
-            # Ignore regions at our level or above, or more than one step down
-            if dist <= 0 or dist > depthParams.step_down:
+    for ix, rx in enumerate(insideRegions):
+        rx_min_d, rx_max_d, rx_has_wires, rx_bb = insideMeta[ix]
+
+        # Direct inside children: 0 < rx_min_d - ry_max_d <= step_down
+        lo = bisect.bisect_left(inMaxDKeys, rx_min_d - step_down)
+        hi = bisect.bisect_left(inMaxDKeys, rx_min_d)
+        cand_in = sorted(inByMaxD[lo:hi])
+        for iy in cand_in:
+            if iy == ix:
+                continue
+            ry_min_d, ry_max_d, ry_has_wires, ry_bb = insideMeta[iy]
+            dist = rx_min_d - ry_max_d
+            if dist <= 0 or dist > step_down:
+                continue
+            ry = insideRegions[iy]
+            if not ry_has_wires:
+                rx["children"].append(ry["id"])
+                continue
+            if not rx_has_wires:
+                continue
+            # Subset ry <= rx requires ry's XY AABB to fit inside rx's XY AABB
+            if (
+                ry_bb[0] < rx_bb[0] - bbox_tol
+                or ry_bb[1] > rx_bb[1] + bbox_tol
+                or ry_bb[2] < rx_bb[2] - bbox_tol
+                or ry_bb[3] > rx_bb[3] + bbox_tol
+            ):
                 continue
             if not ry["region"].cut(rx["region"]).Wires:
                 rx["children"].append(ry["id"])
-        # See which outside region this is a child of- basically inverse of above
-        for ry in [k for k in outsideRegions]:
-            dist = min(ry["depths"]) - max(rx["depths"])
-            # Ignore regions at our level or above, or more than one step down
-            if dist <= 0 or dist > depthParams.step_down:
+
+        # Outside parents of rx: 0 < ry_min_d - rx_max_d <= step_down
+        lo_out = bisect.bisect_right(outMinDKeys, rx_max_d)
+        hi_out = bisect.bisect_right(outMinDKeys, rx_max_d + step_down)
+        cand_out = sorted(outByMinD[lo_out:hi_out])
+        for oy in cand_out:
+            ry_min_d, ry_max_d, ry_has_wires, ry_bb = outsideMeta[oy]
+            dist = ry_min_d - rx_max_d
+            if dist <= 0 or dist > step_down:
                 continue
-            # child if there is NO overlap between the stay-outside and stay-
-            # inside regions
-            # Also a child if the outer region is NULL (includes everything)
-            # NOTE: See "isNull() note" at top of file
-            if not ry["region"].Wires or not rx["region"].common(ry["region"]).Wires:
+            ry = outsideRegions[oy]
+            # Child if outside region is empty (includes everything) or disjoint from rx
+            if not ry_has_wires or not rx_has_wires:
+                ry["children"].append(rx["id"])
+                continue
+            # Disjoint XY AABBs guarantee zero overlap without running OCCT common()
+            if (
+                rx_bb[1] < ry_bb[0] - bbox_tol
+                or rx_bb[0] > ry_bb[1] + bbox_tol
+                or rx_bb[3] < ry_bb[2] - bbox_tol
+                or rx_bb[2] > ry_bb[3] + bbox_tol
+            ):
+                ry["children"].append(rx["id"])
+                continue
+            if not rx["region"].common(ry["region"]).Wires:
                 ry["children"].append(rx["id"])
 
     # Further split regions as necessary for when the stock changes- a region as
@@ -1756,17 +1841,18 @@ def _getWorkingEdgesModelAware(op, obj):
         nonlocal idnumber
         for r in regions:
             depths = sorted(r["depths"], reverse=True)
+            top_stock = stockProjectionDict[depths[0]]
             if areInsideRegions:
-                rcut = r["region"].cut(stockProjectionDict[depths[0]])
+                rcut = r["region"].cut(top_stock)
             else:
                 # NOTE: We may end up with empty "outside" regions in the space
                 # between the top of the stock and the top of the model- want
                 # to machine the entire stock in that case
                 # NOTE: See "isNull() note" at top of file
                 if not r["region"].Wires:
-                    rcut = stockProjectionDict[depths[0]]
+                    rcut = top_stock
                 else:
-                    rcut = stockProjectionDict[depths[0]].cut(r["region"])
+                    rcut = top_stock.cut(r["region"])
 
             # If the region is already entirely within in the stock, there's no
             # way the region can change at a lower depth. That rcut is not
@@ -1780,13 +1866,22 @@ def _getWorkingEdgesModelAware(op, obj):
             # The new region gets all of the children, and becomes a child of
             # the existing region.
             parentdepths = depths[0:1]
-            for d in depths[1:]:
-                if (
-                    areInsideRegions and r["region"].cut(stockProjectionDict[d]).cut(rcut).Wires
-                ) or stockProjectionDict[d].cut(r["region"]).cut(rcut).Wires:
+            for idx_d, d in enumerate(depths[1:], start=1):
+                stock_d = stockProjectionDict[d]
+                if not stock_d.isSame(top_stock):
+                    if areInsideRegions:
+                        diff_wires = r["region"].cut(stock_d).cut(rcut).Wires
+                    else:
+                        next_cut = (
+                            stock_d if not r["region"].Wires else stock_d.cut(r["region"])
+                        )
+                        diff_wires = next_cut.cut(rcut).Wires
+                else:
+                    diff_wires = []
+                if diff_wires:
                     newregion = {
                         "id": idnumber,
-                        "depths": [k for k in depths if k not in parentdepths],
+                        "depths": depths[idx_d:],
                         "region": r["region"],
                         "children": r["children"],
                     }
@@ -1801,7 +1896,7 @@ def _getWorkingEdgesModelAware(op, obj):
                     # recurse and handle splitting that new region if required
                     regions.append(newregion)
                     idnumber += 1
-                    continue
+                    break
                 # If we didn't split at this depth, the parent will keep "control"
                 # of this depth
                 parentdepths.append(d)
