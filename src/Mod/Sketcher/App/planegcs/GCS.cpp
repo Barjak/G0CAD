@@ -2132,9 +2132,31 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
 
     Eigen::VectorXd e(csize),
         e_new(csize);  // vector of all function errors (every constraint is one function)
-    Eigen::MatrixXd J(csize, xsize);  // Jacobi of the subsystem
-    Eigen::MatrixXd A(xsize, xsize);
     Eigen::VectorXd x(xsize), h(xsize), x_new(xsize), g(xsize), diag_A(xsize);
+
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+    constexpr int SPARSE_SOLVE_THRESHOLD = 150;
+    const bool useSparse = (xsize >= SPARSE_SOLVE_THRESHOLD);
+#else
+    const bool useSparse = false;
+#endif
+
+    Eigen::MatrixXd J;
+    Eigen::MatrixXd A;
+    if (!useSparse) {
+        J.resize(csize, xsize);
+        A.resize(xsize, xsize);
+    }
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+    Eigen::SparseMatrix<double> SJ;
+    Eigen::SparseMatrix<double> SA;
+    Eigen::SparseMatrix<double> SI;
+    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> sparseLDLT;
+    if (useSparse) {
+        SI.resize(xsize, xsize);
+        SI.setIdentity();
+    }
+#endif
 
     subsys->redirectParams();
 
@@ -2184,14 +2206,25 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
         }
 
         // J^T J, J^T e
-        subsys->calcJacobi(J);
-
-        A = J.transpose() * J;
-        g = J.transpose() * e;
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+        if (useSparse) {
+            subsys->calcSparseJacobi(SJ);
+            SA = SJ.transpose() * SJ;
+            SA.makeCompressed();
+            g = SJ.transpose() * e;
+            diag_A = SA.diagonal();
+        }
+        else
+#endif
+        {
+            subsys->calcJacobi(J);
+            A = J.transpose() * J;
+            g = J.transpose() * e;
+            diag_A = A.diagonal();  // save diagonal entries so that augmentation can be later canceled
+        }
 
         // Compute ||J^T e||_inf
         double g_inf = g.lpNorm<Eigen::Infinity>();
-        diag_A = A.diagonal();  // save diagonal entries so that augmentation can be later canceled
 
         // check for convergence
         if (g_inf <= eps1) {
@@ -2208,14 +2241,45 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
         // determine increment using adaptive damping
         int k = 0;
         while (k < 50) {
-            // augment normal equations A = A+uI
-            for (int i = 0; i < xsize; ++i) {
-                A(i, i) += mu;
+            double rel_error = 1.0;
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+            if (useSparse) {
+                Eigen::SparseMatrix<double> SA_aug = SA + mu * SI;
+                SA_aug.makeCompressed();
+                bool solved = false;
+                sparseLDLT.compute(SA_aug);
+                if (sparseLDLT.info() == Eigen::Success) {
+                    h = sparseLDLT.solve(g);
+                    if (sparseLDLT.info() == Eigen::Success) {
+                        solved = true;
+                    }
+                }
+                if (!solved) {
+                    Eigen::SparseLU<Eigen::SparseMatrix<double>> sparseLU;
+                    sparseLU.compute(SA_aug);
+                    if (sparseLU.info() == Eigen::Success) {
+                        h = sparseLU.solve(g);
+                        if (sparseLU.info() == Eigen::Success) {
+                            solved = true;
+                        }
+                    }
+                }
+                if (solved) {
+                    rel_error = (SA_aug * h - g).norm() / g.norm();
+                }
             }
+            else
+#endif
+            {
+                // augment normal equations A = A+uI
+                for (int i = 0; i < xsize; ++i) {
+                    A(i, i) += mu;
+                }
 
-            // solve augmented functions A*h=-g
-            h = A.fullPivLu().solve(g);
-            double rel_error = (A * h - g).norm() / g.norm();
+                // solve augmented functions A*h=-g
+                h = A.fullPivLu().solve(g);
+                rel_error = (A * h - g).norm() / g.norm();
+            }
 
             // check if solving works
             if (rel_error < 1e-5) {
@@ -2265,8 +2329,10 @@ SolveStatus System::solve_LM(SubSystem* subsys, bool isRedundantsolving)
 
             mu *= nu;
             nu *= 2.0;
-            for (int i = 0; i < xsize; ++i) {  // restore diagonal J^T J entries
-                A(i, i) = diag_A(i);
+            if (!useSparse) {
+                for (int i = 0; i < xsize; ++i) {  // restore diagonal J^T J entries
+                    A(i, i) = diag_A(i);
+                }
             }
 
             k++;
@@ -2340,17 +2406,40 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
 
     Eigen::VectorXd x(xsize), x_new(xsize);
     Eigen::VectorXd fx(csize), fx_new(csize);
-    Eigen::MatrixXd Jx(csize, xsize), Jx_new(csize, xsize);
     Eigen::VectorXd g(xsize), h_sd(xsize), h_gn(xsize), h_dl(xsize);
+
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+    constexpr int SPARSE_DL_THRESHOLD = 150;
+    const bool useSparse = (xsize >= SPARSE_DL_THRESHOLD && csize >= SPARSE_DL_THRESHOLD);
+#else
+    const bool useSparse = false;
+#endif
+
+    Eigen::MatrixXd Jx;
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+    Eigen::SparseMatrix<double> SJx;
+    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> sparseLDLT;
+#endif
+    if (!useSparse) {
+        Jx.resize(csize, xsize);
+    }
 
     subsys->redirectParams();
 
     double err;
     subsys->getParams(x);
     subsys->calcResidual(fx, err);
-    subsys->calcJacobi(Jx);
-
-    g = Jx.transpose() * (-fx);
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+    if (useSparse) {
+        subsys->calcSparseJacobi(SJx);
+        g = SJx.transpose() * (-fx);
+    }
+    else
+#endif
+    {
+        subsys->calcJacobi(Jx);
+        g = Jx.transpose() * (-fx);
+    }
 
     // get the infinity norm fx_inf and g_inf
     double g_inf = g.lpNorm<Eigen::Infinity>();
@@ -2388,25 +2477,100 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
         }
 
         // get the steepest descent direction
-        alpha = g.squaredNorm() / (Jx * g).squaredNorm();
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+        if (useSparse) {
+            alpha = g.squaredNorm() / (SJx * g).squaredNorm();
+        }
+        else
+#endif
+        {
+            alpha = g.squaredNorm() / (Jx * g).squaredNorm();
+        }
         h_sd = alpha * g;
 
         // get the gauss-newton step
         // https://forum.freecad.org/viewtopic.php?f=10&t=12769&start=50#p106220
         // https://forum.kde.org/viewtopic.php?f=74&t=129439#p346104
-        switch (dogLegGaussStep) {
-            case FullPivLU:
-                h_gn = Jx.fullPivLu().solve(-fx);
-                break;
-            case LeastNormFullPivLU:
-                h_gn = Jx.adjoint() * (Jx * Jx.adjoint()).fullPivLu().solve(-fx);
-                break;
-            case LeastNormLdlt:
-                h_gn = Jx.adjoint() * (Jx * Jx.adjoint()).ldlt().solve(-fx);
-                break;
+        double rel_error = 0.0;
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+        if (useSparse) {
+            bool solved = false;
+            if (dogLegGaussStep == FullPivLU && csize == xsize) {
+                Eigen::SparseLU<Eigen::SparseMatrix<double>> sparseLU;
+                sparseLU.compute(SJx);
+                if (sparseLU.info() == Eigen::Success) {
+                    h_gn = sparseLU.solve(-fx);
+                    if (sparseLU.info() == Eigen::Success) {
+                        solved = true;
+                    }
+                }
+            }
+            if (!solved && (dogLegGaussStep == LeastNormLdlt || dogLegGaussStep == LeastNormFullPivLU)) {
+                Eigen::SparseMatrix<double> JJT = SJx * SJx.transpose();
+                JJT.makeCompressed();
+                sparseLDLT.compute(JJT);
+                if (sparseLDLT.info() == Eigen::Success) {
+                    Eigen::VectorXd y = sparseLDLT.solve(-fx);
+                    if (sparseLDLT.info() == Eigen::Success) {
+                        h_gn = SJx.transpose() * y;
+                        solved = true;
+                    }
+                }
+                if (!solved) {
+                    Eigen::SparseLU<Eigen::SparseMatrix<double>> sparseLU;
+                    sparseLU.compute(JJT);
+                    if (sparseLU.info() == Eigen::Success) {
+                        Eigen::VectorXd y = sparseLU.solve(-fx);
+                        if (sparseLU.info() == Eigen::Success) {
+                            h_gn = SJx.transpose() * y;
+                            solved = true;
+                        }
+                    }
+                }
+            }
+            if (!solved) {
+                Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::COLAMDOrdering<int>> sparseQR;
+                sparseQR.compute(SJx);
+                if (sparseQR.info() == Eigen::Success) {
+                    h_gn = sparseQR.solve(-fx);
+                    if (sparseQR.info() == Eigen::Success) {
+                        solved = true;
+                    }
+                }
+            }
+            if (!solved) {
+                Eigen::MatrixXd Jdense(SJx);
+                switch (dogLegGaussStep) {
+                    case FullPivLU:
+                        h_gn = Jdense.fullPivLu().solve(-fx);
+                        break;
+                    case LeastNormFullPivLU:
+                        h_gn = Jdense.adjoint() * (Jdense * Jdense.adjoint()).fullPivLu().solve(-fx);
+                        break;
+                    case LeastNormLdlt:
+                        h_gn = Jdense.adjoint() * (Jdense * Jdense.adjoint()).ldlt().solve(-fx);
+                        break;
+                }
+            }
+            rel_error = (SJx * h_gn + fx).norm() / fx.norm();
+        }
+        else
+#endif
+        {
+            switch (dogLegGaussStep) {
+                case FullPivLU:
+                    h_gn = Jx.fullPivLu().solve(-fx);
+                    break;
+                case LeastNormFullPivLU:
+                    h_gn = Jx.adjoint() * (Jx * Jx.adjoint()).fullPivLu().solve(-fx);
+                    break;
+                case LeastNormLdlt:
+                    h_gn = Jx.adjoint() * (Jx * Jx.adjoint()).ldlt().solve(-fx);
+                    break;
+            }
+            rel_error = (Jx * h_gn + fx).norm() / fx.norm();
         }
 
-        double rel_error = (Jx * h_gn + fx).norm() / fx.norm();
         if (rel_error > 1e15) {
             break;
         }
@@ -2446,20 +2610,37 @@ SolveStatus System::solve_DL(SubSystem* subsys, bool isRedundantsolving)
         x_new = x + h_dl;
         subsys->setParams(x_new);
         subsys->calcResidual(fx_new, err_new);
-        subsys->calcJacobi(Jx_new);
 
         // calculate the linear model and the update ratio
-        double dL = err - 0.5 * (fx + Jx * h_dl).squaredNorm();
+        double dL = 0.0;
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+        if (useSparse) {
+            dL = err - 0.5 * (fx + SJx * h_dl).squaredNorm();
+        }
+        else
+#endif
+        {
+            dL = err - 0.5 * (fx + Jx * h_dl).squaredNorm();
+        }
         double dF = err - err_new;
         double rho = dL / dF;
 
         if (dF > 0 && dL > 0) {
             x = x_new;
-            Jx = Jx_new;
             fx = fx_new;
             err = err_new;
 
-            g = Jx.transpose() * (-fx);
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+            if (useSparse) {
+                subsys->calcSparseJacobi(SJx);
+                g = SJx.transpose() * (-fx);
+            }
+            else
+#endif
+            {
+                subsys->calcJacobi(Jx);
+                g = Jx.transpose() * (-fx);
+            }
 
             // get infinity norms
             g_inf = g.lpNorm<Eigen::Infinity>();
