@@ -5,7 +5,10 @@
 
 #include "Curve.h"
 #include "Area.h"
+#include <algorithm>
+#include <numeric>
 #include <stdexcept>
+#include <vector>
 
 namespace heeks
 {
@@ -195,42 +198,220 @@ Point CCurve::NearestPoint(const Point& p) const
     return best_point;
 }
 
+namespace
+{
+struct SpanItem
+{
+    Span span;
+    CBox2D box;
+    double cx;
+    double cy;
+};
+
+struct SpanBVHNode
+{
+    CBox2D box;
+    int left = -1;
+    int right = -1;
+    int start = 0;
+    int count = 0;
+};
+
+int buildSpanBVH(std::vector<SpanBVHNode>& nodes, std::vector<SpanItem>& items, int start, int count)
+{
+    const int nodeIdx = static_cast<int>(nodes.size());
+    nodes.emplace_back();
+
+    CBox2D box;
+    for (int i = start; i < start + count; ++i) {
+        box.Insert(items[i].box);
+    }
+    nodes[nodeIdx].box = box;
+
+    constexpr int LEAF_SIZE = 4;
+    if (count <= LEAF_SIZE) {
+        nodes[nodeIdx].start = start;
+        nodes[nodeIdx].count = count;
+        return nodeIdx;
+    }
+
+    const bool splitX = box.Width() >= box.Height();
+    const int mid = start + count / 2;
+    std::nth_element(
+        items.begin() + start,
+        items.begin() + mid,
+        items.begin() + start + count,
+        [splitX](const SpanItem& a, const SpanItem& b) {
+            return splitX ? (a.cx < b.cx) : (a.cy < b.cy);
+        }
+    );
+
+    const int leftIdx = buildSpanBVH(nodes, items, start, mid - start);
+    const int rightIdx = buildSpanBVH(nodes, items, mid, start + count - mid);
+    nodes[nodeIdx].left = leftIdx;
+    nodes[nodeIdx].right = rightIdx;
+    return nodeIdx;
+}
+
+void querySpanBVH(
+    const std::vector<SpanBVHNode>& nodes,
+    const std::vector<SpanItem>& items,
+    int nodeIdx,
+    const Span& querySpan,
+    const CBox2D& queryBox,
+    double& bestDist,
+    double& bestDistSq,
+    Point& bestPoint,
+    bool& bestValid
+)
+{
+    const SpanBVHNode& node = nodes[nodeIdx];
+    if (bestValid && node.box.DistSq(queryBox) >= bestDistSq) {
+        return;
+    }
+
+    if (node.left < 0) {
+        for (int i = node.start; i < node.start + node.count; ++i) {
+            if (bestValid && items[i].box.DistSq(queryBox) >= bestDistSq) {
+                continue;
+            }
+            double dist;
+            Point nearPt = items[i].span.NearestPoint(querySpan, &dist);
+            if (!bestValid || dist < bestDist) {
+                bestDist = dist;
+                bestDistSq = dist * dist;
+                bestPoint = nearPt;
+                bestValid = true;
+            }
+        }
+        return;
+    }
+
+    const double dLeft = nodes[node.left].box.DistSq(queryBox);
+    const double dRight = nodes[node.right].box.DistSq(queryBox);
+    if (dLeft <= dRight) {
+        if (!bestValid || dLeft < bestDistSq) {
+            querySpanBVH(nodes, items, node.left, querySpan, queryBox, bestDist, bestDistSq, bestPoint, bestValid);
+        }
+        if (!bestValid || dRight < bestDistSq) {
+            querySpanBVH(nodes, items, node.right, querySpan, queryBox, bestDist, bestDistSq, bestPoint, bestValid);
+        }
+    }
+    else {
+        if (!bestValid || dRight < bestDistSq) {
+            querySpanBVH(nodes, items, node.right, querySpan, queryBox, bestDist, bestDistSq, bestPoint, bestValid);
+        }
+        if (!bestValid || dLeft < bestDistSq) {
+            querySpanBVH(nodes, items, node.left, querySpan, queryBox, bestDist, bestDistSq, bestPoint, bestValid);
+        }
+    }
+}
+}  // namespace
+
 Point CCurve::NearestPoint(const CCurve& c, double* d) const
 {
     double best_dist = 0.0;
     Point best_point = Point(0, 0);
     bool best_point_valid = false;
-    Point prev_p = Point(0, 0);
-    bool prev_p_valid = false;
-    bool first_span = true;
-    for (std::list<CVertex>::const_iterator It = c.m_vertices.begin(); It != c.m_vertices.end();
-         It++) {
-        const CVertex& vertex = *It;
-        if (prev_p_valid) {
-            double dist;
-            Point near_point = NearestPoint(Span(prev_p, vertex, first_span), &dist);
-            first_span = false;
-            if (!best_point_valid || dist < best_dist) {
-                best_dist = dist;
-                best_point = near_point;
-                best_point_valid = true;
-            }
+
+    const size_t n1 = m_vertices.size() > 1 ? m_vertices.size() - 1 : 0;
+    const size_t n2 = c.m_vertices.size() > 1 ? c.m_vertices.size() - 1 : 0;
+    if (n1 == 0 || n2 == 0) {
+        if (d) {
+            *d = 0.0;
         }
-        prev_p = vertex.m_p;
-        prev_p_valid = true;
+        return best_point;
     }
+
+    if (n1 * n2 <= 64) {
+        Point prev_p = Point(0, 0);
+        bool prev_p_valid = false;
+        bool first_span = true;
+        for (std::list<CVertex>::const_iterator It = c.m_vertices.begin(); It != c.m_vertices.end();
+             It++) {
+            const CVertex& vertex = *It;
+            if (prev_p_valid) {
+                double dist;
+                Point near_point = NearestPoint(Span(prev_p, vertex, first_span), &dist);
+                first_span = false;
+                if (!best_point_valid || dist < best_dist) {
+                    best_dist = dist;
+                    best_point = near_point;
+                    best_point_valid = true;
+                }
+            }
+            prev_p = vertex.m_p;
+            prev_p_valid = true;
+        }
+        if (d) {
+            *d = best_dist;
+        }
+        return best_point;
+    }
+
+    std::vector<SpanItem> items1;
+    items1.reserve(n1);
+    {
+        auto it = m_vertices.begin();
+        Point prev_p = it->m_p;
+        ++it;
+        bool first = true;
+        for (; it != m_vertices.end(); ++it) {
+            Span sp(prev_p, *it, first);
+            first = false;
+            CBox2D box;
+            sp.GetBox(box);
+            Point ctr = box.Centre();
+            items1.push_back(SpanItem {sp, box, ctr.x, ctr.y});
+            prev_p = it->m_p;
+        }
+    }
+
+    std::vector<SpanBVHNode> nodes;
+    nodes.reserve(2 * items1.size());
+    const int rootIdx = buildSpanBVH(nodes, items1, 0, static_cast<int>(items1.size()));
+
+    double best_dist_sq = 0.0;
+    {
+        auto it = c.m_vertices.begin();
+        Point prev_p = it->m_p;
+        ++it;
+        bool first = true;
+        for (; it != c.m_vertices.end(); ++it) {
+            Span sp2(prev_p, *it, first);
+            first = false;
+            CBox2D box2;
+            sp2.GetBox(box2);
+            querySpanBVH(
+                nodes,
+                items1,
+                rootIdx,
+                sp2,
+                box2,
+                best_dist,
+                best_dist_sq,
+                best_point,
+                best_point_valid
+            );
+            if (best_point_valid && best_dist == 0.0) {
+                break;
+            }
+            prev_p = it->m_p;
+        }
+    }
+
     if (d) {
         *d = best_dist;
     }
     return best_point;
 }
 
-void CCurve::GetBox(CBox2D& box)
+void CCurve::GetBox(CBox2D& box) const
 {
     Point prev_p = Point(0, 0);
     bool prev_p_valid = false;
-    for (std::list<CVertex>::iterator It = m_vertices.begin(); It != m_vertices.end(); It++) {
-        CVertex& vertex = *It;
+    for (std::list<CVertex>::const_iterator It = m_vertices.begin(); It != m_vertices.end(); It++) {
+        const CVertex& vertex = *It;
         if (prev_p_valid) {
             Span(prev_p, vertex).GetBox(box);
         }
@@ -447,19 +628,32 @@ void CCurve::RemoveTinySpans()
 Point CCurve::NearestPoint(const Span& p, double* d) const
 {
     double best_dist = 0.0;
+    double best_dist_sq = 0.0;
     Point best_point = Point(0, 0);
     bool best_point_valid = false;
     Point prev_p = Point(0, 0);
     bool prev_p_valid = false;
     bool first_span = true;
+    CBox2D pBox;
+    p.GetBox(pBox);
     for (std::list<CVertex>::const_iterator It = m_vertices.begin(); It != m_vertices.end(); It++) {
         const CVertex& vertex = *It;
         if (prev_p_valid) {
-            double dist;
-            Point near_point = Span(prev_p, vertex, first_span).NearestPoint(p, &dist);
+            Span s(prev_p, vertex, first_span);
             first_span = false;
+            if (best_point_valid) {
+                CBox2D sBox;
+                s.GetBox(sBox);
+                if (sBox.DistSq(pBox) >= best_dist_sq) {
+                    prev_p = vertex.m_p;
+                    continue;
+                }
+            }
+            double dist;
+            Point near_point = s.NearestPoint(p, &dist);
             if (!best_point_valid || dist < best_dist) {
                 best_dist = dist;
+                best_dist_sq = dist * dist;
                 best_point = near_point;
                 best_point_valid = true;
             }
@@ -740,7 +934,7 @@ static Point QuadrantEndPoint(int i)
     }
 }
 
-void Span::GetBox(CBox2D& box)
+void Span::GetBox(CBox2D& box) const
 {
     box.Insert(m_p);
     box.Insert(m_v.m_p);

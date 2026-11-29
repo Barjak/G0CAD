@@ -43,6 +43,20 @@ CAreaOrderer* CInnerCurves::area_orderer = NULL;
 CInnerCurves::CInnerCurves(shared_ptr<CInnerCurves> pOuter, shared_ptr<CCurve> curve)
     : m_pOuter(pOuter)
     , m_curve(curve)
+{
+    if (m_curve) {
+        m_curve->GetBox(m_box);
+    }
+}
+
+CInnerCurves::CInnerCurves(
+    shared_ptr<CInnerCurves> pOuter,
+    shared_ptr<CCurve> curve,
+    const CBox2D& box
+)
+    : m_pOuter(pOuter)
+    , m_curve(curve)
+    , m_box(box)
 {}
 
 CInnerCurves::~CInnerCurves()
@@ -50,11 +64,24 @@ CInnerCurves::~CInnerCurves()
 
 void CInnerCurves::Insert(shared_ptr<CCurve> pcurve)
 {
+    CBox2D pbox;
+    if (pcurve) {
+        pcurve->GetBox(pbox);
+    }
+    Insert(std::move(pcurve), pbox);
+}
+
+void CInnerCurves::Insert(shared_ptr<CCurve> pcurve, const CBox2D& pbox)
+{
     std::list<shared_ptr<CInnerCurves>> outside_of_these;
     std::list<shared_ptr<CInnerCurves>> crossing_these;
+    const double tol = 2.0 / CArea::m_clipper_scale;
 
     // check all inner curves
     for (shared_ptr<CInnerCurves> c : m_inner_curves) {
+        if (pbox.m_valid && c->m_box.m_valid && !pbox.Overlaps(c->m_box, tol)) {
+            continue;
+        }
 
         switch (GetOverlapType(*pcurve, *(c->m_curve))) {
             case eOutside:
@@ -63,7 +90,7 @@ void CInnerCurves::Insert(shared_ptr<CCurve> pcurve)
 
             case eInside:
                 // insert in this inner curve
-                c->Insert(pcurve);
+                c->Insert(pcurve, pbox);
                 return;
 
             case eSiblings:
@@ -76,7 +103,7 @@ void CInnerCurves::Insert(shared_ptr<CCurve> pcurve)
     }
 
     // add as a new inner
-    shared_ptr<CInnerCurves> new_item(new CInnerCurves(shared_from_this(), pcurve));
+    shared_ptr<CInnerCurves> new_item(new CInnerCurves(shared_from_this(), pcurve, pbox));
     this->m_inner_curves.insert(new_item);
 
     for (const shared_ptr<CInnerCurves>& c : outside_of_these) {
@@ -139,6 +166,8 @@ void CInnerCurves::Unite(shared_ptr<CInnerCurves> c)
         CCurve& curve = *It;
         if (It == m_unite_area->m_curves.begin()) {
             m_curve = make_shared<CCurve>(curve);
+            m_box = CBox2D();
+            m_curve->GetBox(m_box);
         }
         else {
             if (curve.IsClockwise()) {

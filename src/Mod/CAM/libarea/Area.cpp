@@ -76,10 +76,10 @@ Point CArea::NearestPoint(const Point& p) const
     return best_point;
 }
 
-void CArea::GetBox(CBox2D& box)
+void CArea::GetBox(CBox2D& box) const
 {
-    for (std::list<CCurve>::iterator It = m_curves.begin(); It != m_curves.end(); It++) {
-        CCurve& curve = *It;
+    for (std::list<CCurve>::const_iterator It = m_curves.begin(); It != m_curves.end(); It++) {
+        const CCurve& curve = *It;
         curve.GetBox(box);
     }
 }
@@ -715,6 +715,20 @@ double CArea::GetArea(bool always_add) const
 
 eOverlapType GetOverlapType(const CCurve& c1, const CCurve& c2)
 {
+    CBox2D b1, b2;
+    c1.GetBox(b1);
+    c2.GetBox(b2);
+    if (!b1.m_valid) {
+        return eInside;
+    }
+    if (!b2.m_valid) {
+        return eOutside;
+    }
+    const double tol = 2.0 / CArea::m_clipper_scale;
+    if (!b1.Overlaps(b2, tol)) {
+        return eSiblings;
+    }
+
     CArea a1;
     a1.m_curves.push_back(c1);
     CArea a2;
@@ -725,20 +739,38 @@ eOverlapType GetOverlapType(const CCurve& c1, const CCurve& c2)
 
 eOverlapType GetOverlapType(const CArea& a1, const CArea& a2)
 {
-    CArea A1(a1);
-
-    A1.Subtract(a2);
-    if (A1.m_curves.size() == 0) {
+    CBox2D b1, b2;
+    a1.GetBox(b1);
+    a2.GetBox(b2);
+    if (!b1.m_valid) {
         return eInside;
     }
-
-    CArea A2(a2);
-    A2.Subtract(a1);
-    if (A2.m_curves.size() == 0) {
+    if (!b2.m_valid) {
         return eOutside;
     }
 
-    A1 = a1;
+    const double tol = 2.0 / CArea::m_clipper_scale;
+    if (!b1.Overlaps(b2, tol)) {
+        return eSiblings;
+    }
+
+    if (b2.Contains(b1, tol)) {
+        CArea A1(a1);
+        A1.Subtract(a2);
+        if (A1.m_curves.size() == 0) {
+            return eInside;
+        }
+    }
+
+    if (b1.Contains(b2, tol)) {
+        CArea A2(a2);
+        A2.Subtract(a1);
+        if (A2.m_curves.size() == 0) {
+            return eOutside;
+        }
+    }
+
+    CArea A1(a1);
     A1.Intersect(a2);
     if (A1.m_curves.size() == 0) {
         return eSiblings;

@@ -227,9 +227,26 @@ void CArea::_Clip(
         metadata.intersections.insert({pt.z, std::make_tuple(e1min, e1max, e2min, e2max)});
     });
 
-    // Execute the operation, potentially producing both closed and open path results
+    // Execute the operation using PolyTree64 to preserve outer-then-holes nesting hierarchy
+    // directly from Clipper2's O(N log N) sweep, avoiding redundant O(K^2 V log V) Reorder().
+    PolyTree64 closedTree;
     Paths64 closedPaths, openPaths;
-    c.Execute(op, fillType, closedPaths, openPaths);
+    c.Execute(op, fillType, closedTree, openPaths);
+
+    auto flattenTree = [](const auto& self, const PolyPath64& node, Paths64& out) -> void {
+        for (const auto& child : node) {
+            if (!child->IsHole()) {
+                out.push_back(child->Polygon());
+                for (const auto& hole : *child) {
+                    out.push_back(hole->Polygon());
+                }
+                for (const auto& hole : *child) {
+                    self(self, *hole, out);
+                }
+            }
+        }
+    };
+    flattenTree(flattenTree, closedTree, closedPaths);
 
     // Reverse open path contents if requested
     if (reverseOpenPathContents) {
@@ -1131,16 +1148,10 @@ void CArea::Offset(double offset)
         ++it;
     }
 
-    // Union, keeping positive edges and dropping negative edges
+    // Union, keeping positive edges and dropping negative edges.
+    // _Clip executes via PolyTree64 and emits curves in outer-then-holes order with
+    // Clipper2's exact CCW/CW orientation, so a subsequent O(K^2 V log V) Reorder() is unnecessary.
     _Clip(ClipType::Union, CArea {}, FillRule::Positive, false, false, std::nullopt, true);
-
-    // I'm preserving this Reorder() call to preserve old behavior, but imo this should not be part
-    // of Offset's spec
-    // Update: also now that I'm reversing the negative offset curves above, this reorder command
-    // should never update curve orientation (just perhaps reorder them). But I don't want to rock
-    // the boat by removing it until all these clipper changes are stable and bugs are no longer
-    // materializing.
-    this->Reorder();
 
     // Sanity check outputs -- should be closed
     for (const CCurve& c : m_curves) {

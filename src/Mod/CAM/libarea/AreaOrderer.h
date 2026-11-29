@@ -33,6 +33,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <memory>
 #include <list>
 #include <set>
+#include "Point.h"
+#include "Box2D.h"
 
 namespace heeks
 {
@@ -46,12 +48,20 @@ class CInnerCurves: public std::enable_shared_from_this<CInnerCurves>
 {
     std::shared_ptr<CInnerCurves> m_pOuter;
     std::shared_ptr<CCurve> m_curve;  // always empty if top level
+    CBox2D m_box;                     // cached AABB of m_curve for O(1) sibling rejection
     std::set<std::shared_ptr<CInnerCurves>> m_inner_curves;
     std::shared_ptr<CArea> m_unite_area;  // new curves made by uniting are stored here
+
+    void Insert(std::shared_ptr<CCurve> pcurve, const CBox2D& pbox);
 
 public:
     static CAreaOrderer* area_orderer;
     CInnerCurves(std::shared_ptr<CInnerCurves> pOuter, std::shared_ptr<CCurve> curve);
+    CInnerCurves(
+        std::shared_ptr<CInnerCurves> pOuter,
+        std::shared_ptr<CCurve> curve,
+        const CBox2D& box
+    );
     CInnerCurves()
     {}
     ~CInnerCurves();

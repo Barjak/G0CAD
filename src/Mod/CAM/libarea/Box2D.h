@@ -162,6 +162,43 @@ public:
     {
         return (m_maxxy.y);
     }
+    bool Overlaps(const CBox2D& b, double tol = 0.0) const
+    {
+        if (!m_valid || !b.m_valid) {
+            return false;
+        }
+        return m_minxy.x <= b.m_maxxy.x + tol && m_maxxy.x + tol >= b.m_minxy.x
+            && m_minxy.y <= b.m_maxxy.y + tol && m_maxxy.y + tol >= b.m_minxy.y;
+    }
+    bool Contains(const CBox2D& b, double tol = 0.0) const
+    {
+        if (!m_valid || !b.m_valid) {
+            return false;
+        }
+        return b.m_minxy.x >= m_minxy.x - tol && b.m_maxxy.x <= m_maxxy.x + tol
+            && b.m_minxy.y >= m_minxy.y - tol && b.m_maxxy.y <= m_maxxy.y + tol;
+    }
+    double DistSq(const CBox2D& b) const
+    {
+        if (!m_valid || !b.m_valid) {
+            return 0.0;
+        }
+        double dx = 0.0;
+        if (m_maxxy.x < b.m_minxy.x) {
+            dx = b.m_minxy.x - m_maxxy.x;
+        }
+        else if (b.m_maxxy.x < m_minxy.x) {
+            dx = m_minxy.x - b.m_maxxy.x;
+        }
+        double dy = 0.0;
+        if (m_maxxy.y < b.m_minxy.y) {
+            dy = b.m_minxy.y - m_maxxy.y;
+        }
+        else if (b.m_maxxy.y < m_minxy.y) {
+            dy = m_minxy.y - b.m_maxxy.y;
+        }
+        return dx * dx + dy * dy;
+    }
 };
 
 }  // namespace heeks

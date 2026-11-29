@@ -8,8 +8,11 @@
 
 #include "Area.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_set>
+#include <vector>
 
 namespace heeks
 {
@@ -21,6 +24,7 @@ class IslandAndOffset
 public:
     const CCurve* island;
     CArea offset;
+    CBox2D offset_box;
     std::list<CCurve> island_inners;
     std::list<IslandAndOffset*> touching_offsets;
 
@@ -46,6 +50,7 @@ public:
             }
             offset.m_curves.resize(1);
         }
+        offset.GetBox(offset_box);
     }
 };
 
@@ -58,11 +63,13 @@ class CurveTree
 public:
     Point point_on_parent;
     CCurve curve;
+    CBox2D curve_box;
     std::list<CurveTree*> inners;
     std::list<const IslandAndOffset*> offset_islands;
     CurveTree(const CCurve& c)
     {
         curve = c;
+        curve.GetBox(curve_box);
     }
     ~CurveTree()
     {}
@@ -217,15 +224,23 @@ static Point GetNearestPoint(
     // find nearest point to test_curve, from curve and all the islands in
     double best_dist;
     Point best_point = curve_tree->curve.NearestPoint(test_curve, &best_dist);
+    double best_dist_sq = best_dist * best_dist;
     *best_curve_tree = curve_tree;
+    CBox2D test_box;
+    test_curve.GetBox(test_box);
     for (std::list<CurveTree*>::iterator It = islands_added.begin(); It != islands_added.end(); It++) {
         CurveTree* island = *It;
+        if (island->curve_box.m_valid && test_box.m_valid
+            && island->curve_box.DistSq(test_box) >= best_dist_sq) {
+            continue;
+        }
         double dist;
         Point p = island->curve.NearestPoint(test_curve, &dist);
         if (dist < best_dist) {
             *best_curve_tree = island;
             best_point = p;
             best_dist = dist;
+            best_dist_sq = dist * dist;
         }
     }
 
@@ -301,8 +316,9 @@ void CurveTree::MakeOffsets2()
             }
 
             smaller.Subtract(island_and_offset->offset);
+            CBox2D subtracted_box = island_and_offset->offset_box;
 
-            std::set<const IslandAndOffset*> added;
+            std::unordered_set<const IslandAndOffset*> added;
 
             std::list<IslandAndOffsetLink> touching_list;
             for (std::list<IslandAndOffset*>::const_iterator It2
@@ -326,6 +342,7 @@ void CurveTree::MakeOffsets2()
                 );
                 touching.add_to->inners.back()->curve.ChangeStart(island_point);
                 smaller.Subtract(touching.island_and_offset->offset);
+                subtracted_box.Insert(touching.island_and_offset->offset_box);
 
                 // add the island offset's inner curves
                 for (std::list<CCurve>::const_iterator It2
@@ -368,18 +385,48 @@ void CurveTree::MakeOffsets2()
             if (CArea::m_please_abort) {
                 return;
             }
-            It = offset_islands.erase(It);
+            auto nextIt = offset_islands.erase(It);
 
-            for (std::set<const IslandAndOffset*>::iterator It2 = added.begin(); It2 != added.end();
-                 It2++) {
-                const IslandAndOffset* i = *It2;
-                offset_islands.remove(i);
+            // Remove all absorbed touching islands in a single O(I) pass while keeping nextIt valid
+            if (!added.empty()) {
+                for (auto rmIt = offset_islands.begin(); rmIt != offset_islands.end();) {
+                    if (added.count(*rmIt) != 0) {
+                        if (rmIt == nextIt) {
+                            nextIt = offset_islands.erase(rmIt);
+                            rmIt = nextIt;
+                        }
+                        else {
+                            rmIt = offset_islands.erase(rmIt);
+                        }
+                    }
+                    else {
+                        ++rmIt;
+                    }
+                }
             }
 
-            if (offset_islands.size() == 0) {
+            if (offset_islands.empty()) {
                 break;
             }
-            It = offset_islands.begin();
+
+            // Only earlier islands whose AABB overlaps subtracted_box could possibly have ceased
+            // to be eInside `smaller`. Re-queue only those for re-checking instead of restarting
+            // from offset_islands.begin().
+            const double tol = 2.0 / CArea::m_clipper_scale;
+            std::list<const IslandAndOffset*> recheck;
+            for (auto prevIt = offset_islands.begin(); prevIt != nextIt;) {
+                auto cur = prevIt++;
+                if ((*cur)->offset_box.Overlaps(subtracted_box, tol)) {
+                    recheck.splice(recheck.end(), offset_islands, cur);
+                }
+            }
+            if (!recheck.empty()) {
+                It = recheck.begin();
+                offset_islands.splice(nextIt, recheck);
+            }
+            else {
+                It = nextIt;
+            }
         }
     }
 
@@ -402,11 +449,15 @@ void CurveTree::MakeOffsets2()
 
         nearest_curve_tree->inners.push_back(new CurveTree(first_curve));
 
+        CBox2D separate_box;
+        separate_area.GetBox(separate_box);
+        const double tol = 2.0 / CArea::m_clipper_scale;
         for (std::list<const IslandAndOffset*>::iterator It = offset_islands.begin();
              It != offset_islands.end();
              It++) {
             const IslandAndOffset* island_and_offset = *It;
-            if (GetOverlapType(island_and_offset->offset, separate_area) == eInside) {
+            if (separate_box.Contains(island_and_offset->offset_box, tol)
+                && GetOverlapType(island_and_offset->offset, separate_area) == eInside) {
                 nearest_curve_tree->inners.back()->offset_islands.push_back(island_and_offset);
             }
             if (CArea::m_please_abort) {
@@ -480,8 +531,7 @@ void recur(std::list<CArea>& arealist, const CArea& a1, const CAreaPocketParams&
         }
     }
     else {
-        // split curves into new areas
-        a_offset.Reorder();
+        // Offset() already emits curves in outer-then-holes order via Clipper2 PolyTree64
         CArea* a2 = NULL;
 
         for (std::list<CCurve>::iterator It = a_offset.m_curves.begin();
@@ -512,15 +562,33 @@ void recur(std::list<CArea>& arealist, const CArea& a1, const CAreaPocketParams&
 
 void MarkOverlappingOffsetIslands(std::list<IslandAndOffset>& offset_islands)
 {
-    for (std::list<IslandAndOffset>::iterator It1 = offset_islands.begin();
-         It1 != offset_islands.end();
-         It1++) {
-        std::list<IslandAndOffset>::iterator It2 = It1;
-        It2++;
-        for (; It2 != offset_islands.end(); It2++) {
-            IslandAndOffset& o1 = *It1;
-            IslandAndOffset& o2 = *It2;
+    std::vector<IslandAndOffset*> sorted;
+    sorted.reserve(offset_islands.size());
+    for (IslandAndOffset& item : offset_islands) {
+        if (item.offset_box.m_valid) {
+            sorted.push_back(&item);
+        }
+    }
+    std::sort(
+        sorted.begin(),
+        sorted.end(),
+        [](const IslandAndOffset* a, const IslandAndOffset* b) {
+            return a->offset_box.MinX() < b->offset_box.MinX();
+        }
+    );
 
+    const double tol = 2.0 / CArea::m_clipper_scale;
+    for (size_t i = 0; i < sorted.size(); ++i) {
+        IslandAndOffset& o1 = *sorted[i];
+        const double maxX1 = o1.offset_box.MaxX() + tol;
+        for (size_t j = i + 1; j < sorted.size(); ++j) {
+            IslandAndOffset& o2 = *sorted[j];
+            if (o2.offset_box.MinX() > maxX1) {
+                break;
+            }
+            if (!o1.offset_box.Overlaps(o2.offset_box, tol)) {
+                continue;
+            }
             if (GetOverlapType(o1.offset, o2.offset) == eCrossing) {
                 o1.touching_offsets.push_back(&o2);
                 o2.touching_offsets.push_back(&o1);
