@@ -8,8 +8,13 @@
 #include "Area.h"
 #include "AreaOrderer.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
+#include <unordered_map>
+#include <vector>
 
 namespace heeks
 {
@@ -332,74 +337,131 @@ void make_zig(const CArea& a, double y0, double y)
     }
 }
 
-std::list<std::list<ZigZag>> reorder_zig_list_list;
-
-void add_reorder_zig(ZigZag& zigzag)
+namespace
 {
-    // look in existing lists
+struct ZigGridKey
+{
+    int64_t x;
+    int64_t y;
+    bool operator==(const ZigGridKey& o) const = default;
+};
 
-    // see if the zag is part of an existing zig
-    if (zigzag.zag.m_vertices.size() > 1) {
-        const Point& zag_e = zigzag.zag.m_vertices.front().m_p;
-        bool zag_removed = false;
-        for (std::list<std::list<ZigZag>>::iterator It = reorder_zig_list_list.begin();
-             It != reorder_zig_list_list.end() && !zag_removed;
-             It++) {
-            std::list<ZigZag>& zigzag_list = *It;
-            for (std::list<ZigZag>::iterator It2 = zigzag_list.begin();
-                 It2 != zigzag_list.end() && !zag_removed;
-                 It2++) {
-                const ZigZag& z = *It2;
-                for (std::list<CVertex>::const_iterator It3 = z.zig.m_vertices.begin();
-                     It3 != z.zig.m_vertices.end() && !zag_removed;
-                     It3++) {
-                    const CVertex& v = *It3;
-                    if ((fabs(zag_e.x - v.m_p.x) < (0.002)) && (fabs(zag_e.y - v.m_p.y) < (0.002))) {
-                        // remove zag from zigzag
-                        zigzag.zag.m_vertices.clear();
-                        zag_removed = true;
+struct ZigGridKeyHash
+{
+    size_t operator()(const ZigGridKey& k) const noexcept
+    {
+        uint64_t h1 = static_cast<uint64_t>(k.x) * 0x9e3779b97f4a7c15ULL;
+        uint64_t h2 = static_cast<uint64_t>(k.y) * 0xbf58476d1ce4e5b9ULL;
+        return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
+    }
+};
+
+constexpr double ZIG_MATCH_TOL = 0.002;
+
+inline ZigGridKey zigCell(const Point& p)
+{
+    return ZigGridKey {
+        static_cast<int64_t>(std::floor(p.x / ZIG_MATCH_TOL)),
+        static_cast<int64_t>(std::floor(p.y / ZIG_MATCH_TOL))
+    };
+}
+}  // namespace
+
+void reorder_zigs()
+{
+    std::vector<std::list<ZigZag>> chains;
+    chains.reserve(zigzag_list_for_zigs.size());
+
+    // Spatial hash of all vertices of all previously added zigs (for O(1) zag overlap removal)
+    std::unordered_map<ZigGridKey, std::vector<Point>, ZigGridKeyHash> zigVertexGrid;
+    // Spatial hash of active chain tail endpoints (cell -> chain indices)
+    std::unordered_map<ZigGridKey, std::vector<size_t>, ZigGridKeyHash> chainTailGrid;
+
+    for (ZigZag& zigzag : zigzag_list_for_zigs) {
+        if (zigzag.zig.m_vertices.empty()) {
+            continue;
+        }
+
+        // Check if the zag starts at a vertex of any existing zig (3x3 cell neighborhood)
+        if (zigzag.zag.m_vertices.size() > 1) {
+            const Point& zag_e = zigzag.zag.m_vertices.front().m_p;
+            const ZigGridKey base = zigCell(zag_e);
+            bool zag_removed = false;
+            for (int64_t dx = -1; dx <= 1 && !zag_removed; ++dx) {
+                for (int64_t dy = -1; dy <= 1 && !zag_removed; ++dy) {
+                    auto it = zigVertexGrid.find(ZigGridKey {base.x + dx, base.y + dy});
+                    if (it == zigVertexGrid.end()) {
+                        continue;
+                    }
+                    for (const Point& vp : it->second) {
+                        if (std::fabs(zag_e.x - vp.x) < ZIG_MATCH_TOL
+                            && std::fabs(zag_e.y - vp.y) < ZIG_MATCH_TOL) {
+                            zigzag.zag.m_vertices.clear();
+                            zag_removed = true;
+                            break;
+                        }
                     }
                 }
             }
         }
-    }
 
-    // see if the zigzag can join the end of an existing list
-    const Point& zig_s = zigzag.zig.m_vertices.front().m_p;
-    for (std::list<std::list<ZigZag>>::iterator It = reorder_zig_list_list.begin();
-         It != reorder_zig_list_list.end();
-         It++) {
-        std::list<ZigZag>& zigzag_list = *It;
-        const ZigZag& last_zigzag = zigzag_list.back();
-        const Point& e = last_zigzag.zig.m_vertices.back().m_p;
-        if ((fabs(zig_s.x - e.x) < (0.002)) && (fabs(zig_s.y - e.y) < (0.002))) {
-            zigzag_list.push_back(zigzag);
-            return;
+        // Find the earliest existing chain whose tail endpoint matches zig_s within ZIG_MATCH_TOL
+        const Point& zig_s = zigzag.zig.m_vertices.front().m_p;
+        const ZigGridKey sBase = zigCell(zig_s);
+        size_t matchIdx = chains.size();
+        for (int64_t dx = -1; dx <= 1; ++dx) {
+            for (int64_t dy = -1; dy <= 1; ++dy) {
+                auto it = chainTailGrid.find(ZigGridKey {sBase.x + dx, sBase.y + dy});
+                if (it == chainTailGrid.end()) {
+                    continue;
+                }
+                for (size_t idx : it->second) {
+                    if (idx >= matchIdx) {
+                        continue;
+                    }
+                    const Point& e = chains[idx].back().zig.m_vertices.back().m_p;
+                    if (std::fabs(zig_s.x - e.x) < ZIG_MATCH_TOL
+                        && std::fabs(zig_s.y - e.y) < ZIG_MATCH_TOL) {
+                        matchIdx = idx;
+                    }
+                }
+            }
         }
-    }
 
-    // else add a new list
-    std::list<ZigZag> zigzag_list;
-    zigzag_list.push_back(zigzag);
-    reorder_zig_list_list.push_back(zigzag_list);
-}
+        const Point newTail = zigzag.zig.m_vertices.back().m_p;
+        if (matchIdx < chains.size()) {
+            // Remove matchIdx from its previous tail cell
+            const Point oldTail = chains[matchIdx].back().zig.m_vertices.back().m_p;
+            const ZigGridKey oldKey = zigCell(oldTail);
+            auto oldIt = chainTailGrid.find(oldKey);
+            if (oldIt != chainTailGrid.end()) {
+                auto& vec = oldIt->second;
+                auto pos = std::find(vec.begin(), vec.end(), matchIdx);
+                if (pos != vec.end()) {
+                    *pos = vec.back();
+                    vec.pop_back();
+                }
+            }
+            chains[matchIdx].push_back(zigzag);
+            chainTailGrid[zigCell(newTail)].push_back(matchIdx);
+        }
+        else {
+            const size_t newIdx = chains.size();
+            chains.emplace_back();
+            chains.back().push_back(zigzag);
+            chainTailGrid[zigCell(newTail)].push_back(newIdx);
+        }
 
-void reorder_zigs()
-{
-    for (std::list<ZigZag>::iterator It = zigzag_list_for_zigs.begin();
-         It != zigzag_list_for_zigs.end();
-         It++) {
-        ZigZag& zigzag = *It;
-        add_reorder_zig(zigzag);
+        // Register all vertices of the newly added zig in zigVertexGrid
+        for (const CVertex& v : zigzag.zig.m_vertices) {
+            zigVertexGrid[zigCell(v.m_p)].push_back(v.m_p);
+        }
     }
 
     zigzag_list_for_zigs.clear();
 
-    for (std::list<std::list<ZigZag>>::iterator It = reorder_zig_list_list.begin();
-         It != reorder_zig_list_list.end();
-         It++) {
-        std::list<ZigZag>& zigzag_list = *It;
-        if (zigzag_list.size() == 0) {
+    for (std::list<ZigZag>& zigzag_list : chains) {
+        if (zigzag_list.empty()) {
             continue;
         }
 
@@ -430,7 +492,6 @@ void reorder_zigs()
             }
         }
     }
-    reorder_zig_list_list.clear();
 }
 
 static void zigzag(const CArea& input_a)
@@ -446,12 +507,11 @@ static void zigzag(const CArea& input_a)
     CBox2D b;
     a.GetBox(b);
 
-    double x0 = b.MinX() - 1.0;
-    double x1 = b.MaxX() + 1.0;
+    const double x0 = b.MinX() - 1.0;
+    const double x1 = b.MaxX() + 1.0;
 
-    double height = b.MaxY() - b.MinY();
-    int num_steps = int(height / stepover_for_pocket + 1);
-    double y = b.MinY();
+    const double height = b.MaxY() - b.MinY();
+    const int num_steps = int(height / stepover_for_pocket + 1);
     Point null_point(0, 0);
     rightward_for_zigs = true;
 
@@ -459,30 +519,143 @@ static void zigzag(const CArea& input_a)
         return;
     }
 
-    double step_percent_increment = 0.8 * CArea::m_single_area_processing_length / num_steps;
+    // Precompute exact strip Y coordinates matching iterative addition
+    std::vector<double> ys(static_cast<size_t>(num_steps) + 1);
+    ys[0] = b.MinY();
+    for (int i = 0; i < num_steps; ++i) {
+        ys[static_cast<size_t>(i) + 1] = ys[static_cast<size_t>(i)] + stepover_for_pocket;
+    }
 
-    for (int i = 0; i < num_steps; i++) {
-        double y0 = y;
-        y = y + stepover_for_pocket;
-        Point p0(x0, y0);
-        Point p1(x0, y);
-        Point p2(x1, y);
-        Point p3(x1, y0);
+    // Precompute Y-bounds of each curve in `a` so chunks only clip curves overlapping their Y-band
+    std::vector<std::pair<const CCurve*, CBox2D>> curveBoxes;
+    curveBoxes.reserve(a.m_curves.size());
+    for (const CCurve& curve : a.m_curves) {
+        CBox2D cb;
+        curve.GetBox(cb);
+        curveBoxes.emplace_back(&curve, cb);
+    }
+
+    auto makeStripRect = [&](double y0, double y1) {
         CCurve c;
+        Point p0(x0, y0);
+        Point p1(x0, y1);
+        Point p2(x1, y1);
+        Point p3(x1, y0);
         c.m_vertices.emplace_back(0, p0, null_point);
         c.m_vertices.emplace_back(0, p3, null_point);
         c.m_vertices.emplace_back(0, p2, null_point);
         c.m_vertices.emplace_back(0, p1, null_point);
         c.m_vertices.emplace_back(0, p0, null_point);
-        CArea a2;
-        a2.m_curves.push_back(c);
-        a2.Intersect(a);
-        make_zig(a2, y0, y);
-        rightward_for_zigs = !rightward_for_zigs;
-        if (CArea::m_please_abort) {
-            return;
+        return c;
+    };
+
+    const double step_percent_increment = 0.8 * CArea::m_single_area_processing_length / num_steps;
+    const double yTol = 2.0 / CArea::m_clipper_scale;
+    const bool canBatchStrips = (stepover_for_pocket * CArea::m_clipper_scale > 4.0);
+
+    if (!canBatchStrips) {
+        for (int i = 0; i < num_steps; i++) {
+            const double y0 = ys[static_cast<size_t>(i)];
+            const double y1 = ys[static_cast<size_t>(i) + 1];
+            CArea activeA;
+            for (const auto& [cp, cb] : curveBoxes) {
+                if (cb.m_valid && cb.MaxY() >= y0 - yTol && cb.MinY() <= y1 + yTol) {
+                    activeA.m_curves.push_back(*cp);
+                }
+            }
+            if (!activeA.m_curves.empty()) {
+                CArea a2;
+                a2.m_curves.push_back(makeStripRect(y0, y1));
+                a2.Intersect(activeA);
+                make_zig(a2, y0, y1);
+            }
+            rightward_for_zigs = !rightward_for_zigs;
+            if (CArea::m_please_abort) {
+                return;
+            }
+            CArea::m_processing_done += step_percent_increment;
         }
-        CArea::m_processing_done += step_percent_increment;
+    }
+    else {
+        // Batch strips in chunks, separating even and odd strips so strips within each
+        // batch are separated by a full stepover gap and clipped in a single Clipper2 sweep.
+        constexpr int CHUNK_STRIPS = 128;
+        std::vector<CArea> stripResults(CHUNK_STRIPS);
+
+        for (int chunkStart = 0; chunkStart < num_steps; chunkStart += CHUNK_STRIPS) {
+            if (CArea::m_please_abort) {
+                return;
+            }
+            const int chunkEnd = std::min(num_steps, chunkStart + CHUNK_STRIPS);
+            const int chunkLen = chunkEnd - chunkStart;
+            const double chunkY0 = ys[static_cast<size_t>(chunkStart)];
+            const double chunkY1 = ys[static_cast<size_t>(chunkEnd)];
+
+            CArea activeA;
+            for (const auto& [cp, cb] : curveBoxes) {
+                if (cb.m_valid && cb.MaxY() >= chunkY0 - yTol && cb.MinY() <= chunkY1 + yTol) {
+                    activeA.m_curves.push_back(*cp);
+                }
+            }
+
+            if (!activeA.m_curves.empty()) {
+                for (int k = 0; k < chunkLen; ++k) {
+                    stripResults[static_cast<size_t>(k)].m_curves.clear();
+                }
+
+                for (int parity = 0; parity < 2; ++parity) {
+                    CArea batchStrips;
+                    for (int i = chunkStart + parity; i < chunkEnd; i += 2) {
+                        batchStrips.m_curves.push_back(
+                            makeStripRect(ys[static_cast<size_t>(i)], ys[static_cast<size_t>(i) + 1])
+                        );
+                    }
+                    if (batchStrips.m_curves.empty()) {
+                        continue;
+                    }
+                    batchStrips.Intersect(activeA);
+
+                    for (const CCurve& outCurve : batchStrips.m_curves) {
+                        CBox2D cb;
+                        outCurve.GetBox(cb);
+                        if (!cb.m_valid) {
+                            continue;
+                        }
+                        const double cy = 0.5 * (cb.MinY() + cb.MaxY());
+                        const double baseY = chunkY0 + (parity + 0.5) * stepover_for_pocket;
+                        int slot = static_cast<int>(std::llround((cy - baseY) / (2.0 * stepover_for_pocket)));
+                        int localIdx = parity + 2 * slot;
+                        if (localIdx < 0) {
+                            localIdx = parity;
+                        }
+                        if (localIdx >= chunkLen) {
+                            localIdx = chunkLen - 1;
+                            if ((localIdx & 1) != parity) {
+                                localIdx = std::max(0, localIdx - 1);
+                            }
+                        }
+                        stripResults[static_cast<size_t>(localIdx)].m_curves.push_back(outCurve);
+                    }
+                }
+
+                for (int k = 0; k < chunkLen; ++k) {
+                    const int i = chunkStart + k;
+                    if (!stripResults[static_cast<size_t>(k)].m_curves.empty()) {
+                        make_zig(
+                            stripResults[static_cast<size_t>(k)],
+                            ys[static_cast<size_t>(i)],
+                            ys[static_cast<size_t>(i) + 1]
+                        );
+                    }
+                    rightward_for_zigs = !rightward_for_zigs;
+                }
+            }
+            else if (chunkLen & 1) {
+                rightward_for_zigs = !rightward_for_zigs;
+            }
+
+            CArea::m_processing_done += step_percent_increment * chunkLen;
+        }
     }
 
     reorder_zigs();
