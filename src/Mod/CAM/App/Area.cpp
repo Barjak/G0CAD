@@ -25,11 +25,14 @@
 // From Boost 1.75 on the geometry component requires C++14
 #define BOOST_GEOMETRY_DISABLE_DEPRECATED_03_WARNING
 
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 
 using namespace std;
 
@@ -3737,37 +3740,160 @@ std::list<TopoDS_Shape> Area::sortWires(
     }
 
     if (use_bound || sort_mode == SortMode2D5 || sort_mode == SortModeGreedy) {
+        // Group coplanar planar shapes in O(S) expected time using a canonicalized
+        // (normal, signed-offset) spatial hash instead of O(S^2) pairwise IsCoplanar scans.
+        struct PlaneKey
+        {
+            int64_t nx, ny, nz, d;
+            bool operator==(const PlaneKey& o) const
+            {
+                return nx == o.nx && ny == o.ny && nz == o.nz && d == o.d;
+            }
+        };
+        struct PlaneKeyHash
+        {
+            size_t operator()(const PlaneKey& k) const noexcept
+            {
+                uint64_t h = static_cast<uint64_t>(k.nx) * 73856093ULL;
+                h ^= static_cast<uint64_t>(k.ny) * 19349663ULL;
+                h ^= static_cast<uint64_t>(k.nz) * 83492791ULL;
+                h ^= static_cast<uint64_t>(k.d) * 2654435761ULL;
+                h ^= (h >> 33);
+                h *= 0xff51afd7ed558ccdULL;
+                h ^= (h >> 33);
+                return static_cast<size_t>(h);
+            }
+        };
+        struct PlaneGroup
+        {
+            std::list<ShapeInfo>::iterator rep;
+            TopoDS_Compound comp;
+            bool hasCompound {false};
+        };
+
+        bounds.SetGap(0.0);
+        double bx0 = 0.0, by0 = 0.0, bz0 = 0.0, bx1 = 0.0, by1 = 0.0, bz1 = 0.0;
+        if (!bounds.IsVoid()) {
+            bounds.Get(bx0, by0, bz0, bx1, by1, bz1);
+        }
+        const gp_Pnt origin(0.5 * (bx0 + bx1), 0.5 * (by0 + by1), 0.5 * (bz0 + bz1));
+        const double maxSpan = std::max({bx1 - bx0, by1 - by0, bz1 - bz0, 1.0});
+        const double nCell = 1e-4;
+        const double dCell = std::max(1e-4, maxSpan * 1e-5);
+        const double invN = 1.0 / nCell;
+        const double invD = 1.0 / dCell;
+
+        auto makeKey = [&](const gp_Dir& dir, const gp_Pnt& loc, double sign) -> PlaneKey {
+            const double nx = dir.X() * sign;
+            const double ny = dir.Y() * sign;
+            const double nz = dir.Z() * sign;
+            const double d = nx * (loc.X() - origin.X()) + ny * (loc.Y() - origin.Y())
+                + nz * (loc.Z() - origin.Z());
+            return PlaneKey {
+                static_cast<int64_t>(std::floor(nx * invN)),
+                static_cast<int64_t>(std::floor(ny * invN)),
+                static_cast<int64_t>(std::floor(nz * invN)),
+                static_cast<int64_t>(std::floor(d * invD))
+            };
+        };
+
+        std::vector<PlaneGroup> groups;
+        groups.reserve(shape_list.size());
+        std::unordered_map<PlaneKey, std::vector<size_t>, PlaneKeyHash> bucketMap;
+        bucketMap.reserve(shape_list.size() * 2);
+        TopoDS_Builder builder;
 
         for (auto itNext = shape_list.begin(), it = itNext; it != shape_list.end(); it = itNext) {
             ++itNext;
             if (!it->myPlanar) {
                 continue;
             }
-            TopoDS_Builder builder;
-            TopoDS_Compound comp;
-            builder.MakeCompound(comp);
-            bool empty = true;
-            for (auto itNext3 = itNext, itNext2 = itNext; itNext2 != shape_list.end();
-                 itNext2 = itNext3) {
-                ++itNext3;
-                if (!itNext2->myPlanar
-                    || !it->myPln.Position().IsCoplanar(
-                        itNext2->myPln.Position(),
-                        Precision::Confusion(),
-                        Precision::Confusion()
-                    )) {
-                    continue;
-                }
-                if (itNext == itNext2) {
-                    ++itNext;
-                }
-                builder.Add(comp, itNext2->myShape);
-                shape_list.erase(itNext2);
-                empty = false;
+            const gp_Ax3& pos = it->myPln.Position();
+            const gp_Dir& dir = pos.Direction();
+            const gp_Pnt& loc = pos.Location();
+            const double ax = std::abs(dir.X());
+            const double ay = std::abs(dir.Y());
+            const double az = std::abs(dir.Z());
+            double sign = 1.0;
+            bool ambiguousSign = false;
+            if (ax >= ay && ax >= az) {
+                sign = dir.X() >= 0.0 ? 1.0 : -1.0;
+                ambiguousSign = (ax - std::max(ay, az)) < 1e-3;
             }
-            if (!empty) {
-                builder.Add(comp, it->myShape);
-                it->myShape = comp;
+            else if (ay >= ax && ay >= az) {
+                sign = dir.Y() >= 0.0 ? 1.0 : -1.0;
+                ambiguousSign = (ay - std::max(ax, az)) < 1e-3;
+            }
+            else {
+                sign = dir.Z() >= 0.0 ? 1.0 : -1.0;
+                ambiguousSign = (az - std::max(ax, ay)) < 1e-3;
+            }
+
+            size_t foundGroup = groups.size();
+            const int nSigns = ambiguousSign ? 2 : 1;
+            const double signs[2] = {sign, -sign};
+            for (int si = 0; si < nSigns && foundGroup == groups.size(); ++si) {
+                const PlaneKey baseKey = makeKey(dir, loc, signs[si]);
+                for (int64_t dnx = -1; dnx <= 1 && foundGroup == groups.size(); ++dnx) {
+                    for (int64_t dny = -1; dny <= 1 && foundGroup == groups.size(); ++dny) {
+                        for (int64_t dnz = -1; dnz <= 1 && foundGroup == groups.size(); ++dnz) {
+                            for (int64_t dd = -1; dd <= 1 && foundGroup == groups.size(); ++dd) {
+                                auto mapIt = bucketMap.find(
+                                    PlaneKey {
+                                        baseKey.nx + dnx,
+                                        baseKey.ny + dny,
+                                        baseKey.nz + dnz,
+                                        baseKey.d + dd
+                                    }
+                                );
+                                if (mapIt == bucketMap.end()) {
+                                    continue;
+                                }
+                                for (size_t gIdx : mapIt->second) {
+                                    if (groups[gIdx].rep->myPln.Position().IsCoplanar(
+                                            pos,
+                                            Precision::Confusion(),
+                                            Precision::Confusion()
+                                        )) {
+                                        foundGroup = gIdx;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (foundGroup < groups.size()) {
+                PlaneGroup& grp = groups[foundGroup];
+                if (!grp.hasCompound) {
+                    builder.MakeCompound(grp.comp);
+                    grp.hasCompound = true;
+                }
+                builder.Add(grp.comp, it->myShape);
+                shape_list.erase(it);
+            }
+            else {
+                const size_t newIdx = groups.size();
+                PlaneGroup grp;
+                grp.rep = it;
+                groups.push_back(grp);
+                const PlaneKey k0 = makeKey(dir, loc, sign);
+                bucketMap[k0].push_back(newIdx);
+                if (ambiguousSign) {
+                    const PlaneKey k1 = makeKey(dir, loc, -sign);
+                    if (!(k1 == k0)) {
+                        bucketMap[k1].push_back(newIdx);
+                    }
+                }
+            }
+        }
+
+        for (PlaneGroup& grp : groups) {
+            if (grp.hasCompound) {
+                builder.Add(grp.comp, grp.rep->myShape);
+                grp.rep->myShape = grp.comp;
             }
         }
     }

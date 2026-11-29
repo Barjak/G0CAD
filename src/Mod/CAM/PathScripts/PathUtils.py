@@ -600,52 +600,125 @@ def sort_locations(locations, keys, attractors=None):
     keys: two-element list of keys for X and Y coordinates. for example ['x','y']
     originally written by m0n5t3r for PathHelix
     """
-    from queue import PriorityQueue
-    from collections import defaultdict
+    n = len(locations)
+    if n == 0:
+        return []
+    if n == 1:
+        res = [locations[0]]
+        locations.clear()
+        return res
 
     if attractors is None:
         attractors = []
 
     attractors = attractors or [keys[0]]
 
-    def sqdist(a, b):
-        """square Euclidean distance"""
-        d = 0
-        for k in keys:
-            d += (a[k] - b[k]) ** 2
+    # Precompute coordinates and attractor weights once in O(N).
+    # Lifting weight(j) into an extra coordinate sqrt(weight(j) - min_w) turns
+    # sqdist(j, cur) + weight(j) into exact Euclidean distance in (D+1)D for O(N log N) cKDTree.
+    try:
+        import numpy as np
+        from scipy.spatial import cKDTree
+    except ImportError:
+        np = None
+        cKDTree = None
 
-        return d
-
-    def weight(location):
-        w = 0
-
+    if np is not None:
+        coords = np.empty((n, len(keys)), dtype=np.float64)
+        for col, k in enumerate(keys):
+            coords[:, col] = [loc[k] for loc in locations]
+        weights = np.zeros(n, dtype=np.float64)
         for k in attractors:
-            w += abs(location[k])
+            weights += np.abs([loc[k] for loc in locations])
 
-        return w
+        out = []
+        if cKDTree is not None and n >= 128:
+            min_w = float(weights.min())
+            lifted = np.empty((n, len(keys) + 1), dtype=np.float64)
+            lifted[:, :-1] = coords
+            lifted[:, -1] = np.sqrt(np.maximum(0.0, weights - min_w))
 
-    def find_closest(location_list, location, dist):
-        q = PriorityQueue()
+            alive_indices = np.arange(n, dtype=np.int64)
+            alive_mask = np.ones(n, dtype=bool)
+            tree_indices = alive_indices
+            tree = cKDTree(lifted)
+            dead_in_tree = 0
+            query_pt = np.zeros(len(keys) + 1, dtype=np.float64)
 
-        for i, j in enumerate(location_list):
-            # prevent dictionary comparison by inserting the index
-            q.put((dist(j, location) + weight(j), i, j))
+            for step in range(n):
+                remaining = n - step
+                if remaining <= 32:
+                    # Direct vectorized exact argmin for the tiny tail
+                    rem_idx = np.flatnonzero(alive_mask)
+                    diff = coords[rem_idx] - query_pt[:-1]
+                    scores = np.einsum("ij,ij->i", diff, diff) + weights[rem_idx]
+                    best = int(rem_idx[int(np.argmin(scores))])
+                else:
+                    if dead_in_tree * 2 >= len(tree_indices):
+                        tree_indices = np.flatnonzero(alive_mask)
+                        tree = cKDTree(lifted[tree_indices])
+                        dead_in_tree = 0
+                    k_query = min(8, len(tree_indices))
+                    best = -1
+                    while best < 0:
+                        _, idxs = tree.query(query_pt, k=k_query)
+                        if k_query == 1:
+                            cand = int(tree_indices[int(idxs)])
+                            if alive_mask[cand]:
+                                best = cand
+                        else:
+                            for pos in idxs:
+                                cand = int(tree_indices[int(pos)])
+                                if alive_mask[cand]:
+                                    best = cand
+                                    break
+                        if best < 0:
+                            if k_query >= len(tree_indices):
+                                rem_idx = np.flatnonzero(alive_mask)
+                                diff = coords[rem_idx] - query_pt[:-1]
+                                scores = np.einsum("ij,ij->i", diff, diff) + weights[rem_idx]
+                                best = int(rem_idx[int(np.argmin(scores))])
+                            else:
+                                k_query = min(k_query * 4, len(tree_indices))
 
-        _, i, result = q.get()
+                alive_mask[best] = False
+                dead_in_tree += 1
+                out.append(locations[best])
+                query_pt[:-1] = coords[best]
+        else:
+            alive_mask = np.ones(n, dtype=bool)
+            cur = np.zeros(len(keys), dtype=np.float64)
+            for _ in range(n):
+                rem_idx = np.flatnonzero(alive_mask)
+                diff = coords[rem_idx] - cur
+                scores = np.einsum("ij,ij->i", diff, diff) + weights[rem_idx]
+                best = int(rem_idx[int(np.argmin(scores))])
+                alive_mask[best] = False
+                out.append(locations[best])
+                cur = coords[best]
 
-        return result
+        locations.clear()
+        return out
 
+    # Pure-Python fallback (O(N^2), without PriorityQueue lock overhead or list.remove)
+    pts = [tuple(loc[k] for k in keys) for loc in locations]
+    wts = [sum(abs(loc[k]) for k in attractors) for loc in locations]
+    rem = list(range(n))
+    cur = tuple(0.0 for _ in keys)
     out = []
-    zero = defaultdict(lambda: 0)
-
-    out.append(find_closest(locations, zero, sqdist))
-    locations.remove(out[-1])
-
-    while locations:
-        closest = find_closest(locations, out[-1], sqdist)
-        out.append(closest)
-        locations.remove(closest)
-
+    while rem:
+        best_pos = 0
+        best_score = float("inf")
+        for pos, idx in enumerate(rem):
+            p = pts[idx]
+            d = sum((p[c] - cur[c]) ** 2 for c in range(len(keys))) + wts[idx]
+            if d < best_score:
+                best_score = d
+                best_pos = pos
+        chosen = rem.pop(best_pos)
+        out.append(locations[chosen])
+        cur = pts[chosen]
+    locations.clear()
     return out
 
 

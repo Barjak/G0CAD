@@ -546,51 +546,59 @@ class ObjectPocket(PathPocketBase.ObjectPocket):
     def findSharedEdges(self, subObjTups):
         """findSharedEdges(self, subObjTups)
         Find connected edges given a group of faces"""
-        searchedList = []
         shared = []
-        touching = {}
+        touching = {sub: [] for sub, _ in subObjTups}
+        touchingSeen = {sub: set() for sub, _ in subObjTups}
         touchingCleaned = {}
 
-        # Prepare dictionary for edges in shared
-        for sub, face in subObjTups:
-            touching[sub] = []
+        # Hash edges by quantized (CenterOfMass, Length) in O(sum E_f) instead of
+        # O(F^2 * E_f^2) all-pairs isSame() scans and repeated face.Edges allocations.
+        buckets = {}
+        for fIdx, (sub, face) in enumerate(subObjTups):
+            for ei, edg in enumerate(face.Edges):
+                com = edg.CenterOfMass
+                key = (
+                    round(com.x, 4),
+                    round(com.y, 4),
+                    round(com.z, 4),
+                    round(edg.Length, 4),
+                )
+                buckets.setdefault(key, []).append((fIdx, sub, face, ei, edg))
 
-        # prepare list of indexes as proxies for subObjTups items
-        checkoutList = list(range(len(subObjTups)))
+        # Collect shared pairs in the exact same order as original checkoutList.pop()
+        # (fIdx1 descending, fIdx2 ascending < fIdx1, ei1 ascending, ei2 ascending)
+        matches = []
+        for bucket in buckets.values():
+            if len(bucket) < 2:
+                continue
+            for a in range(len(bucket)):
+                f1, sub1, face1, ei1, edg1 = bucket[a]
+                for b in range(a + 1, len(bucket)):
+                    f2, sub2, face2, ei2, edg2 = bucket[b]
+                    if f1 == f2:
+                        continue
+                    if edg1.isSame(edg2):
+                        # Larger face index was popped first in original checkoutList
+                        if f1 > f2:
+                            matches.append((f1, f2, ei1, ei2, sub1, face1, sub2))
+                        else:
+                            matches.append((f2, f1, ei2, ei1, sub2, face2, sub1))
 
-        for co in range(len(checkoutList)):
-            if len(checkoutList) < 2:
-                break
+        matches.sort(key=lambda m: (-m[0], m[1], m[2], m[3]))
+        for f1, f2, ei1, ei2, sub1, face1, sub2 in matches:
+            Path.Log.debug(
+                "{}.Edges[{}] connects at {}.Edges[{}]".format(sub1, ei1, sub2, ei2)
+            )
+            shared.append((sub1, face1, ei1))
+            if ei1 not in touchingSeen[sub1]:
+                touchingSeen[sub1].add(ei1)
+                touching[sub1].append(ei1)
+            if ei2 not in touchingSeen[sub2]:
+                touchingSeen[sub2].add(ei2)
+                touching[sub2].append(ei2)
 
-            # Checkout  first sub for analysis
-            checkedOut1 = checkoutList.pop()
-            searchedList.append(checkedOut1)
-            sub1, face1 = subObjTups[checkedOut1]
-
-            # Compare checked out sub to others for shared
-            for co in range(len(checkoutList)):
-                # Checkout  second sub for analysis
-                sub2, face2 = subObjTups[co]
-
-                # analyze two subs for common faces
-                for ei1 in range(len(face1.Edges)):
-                    edg1 = face1.Edges[ei1]
-                    for ei2 in range(len(face2.Edges)):
-                        edg2 = face2.Edges[ei2]
-                        if edg1.isSame(edg2) is True:
-                            Path.Log.debug(
-                                "{}.Edges[{}] connects at {}.Edges[{}]".format(sub1, ei1, sub2, ei2)
-                            )
-                            shared.append((sub1, face1, ei1))
-                            touching[sub1].append(ei1)
-                            touching[sub2].append(ei2)
-        # Efor
-        # Remove duplicates from edge lists
-        for key, value in touching.items():
-            touchingCleaned[key] = []
-            for s in value:
-                if s not in touchingCleaned[key]:
-                    touchingCleaned[key].append(s)
+        for sub in touching:
+            touchingCleaned[sub] = touching[sub]
 
         return shared, touchingCleaned
 

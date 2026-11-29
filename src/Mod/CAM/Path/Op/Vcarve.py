@@ -93,45 +93,157 @@ def _collectVoronoiWires(vd):
             return None
         return vEnd
 
+    from collections import deque
+
+    knot_queue = deque(knots)
     wires = []
-    while knots:
+    while knot_queue:
+        vFirst = knot_queue[0]
+        if not vertex[vFirst]:
+            knot_queue.popleft()
+            continue
         we = []
-        vFirst = knots[0]
         vStart = vFirst
-        vLast = vFirst
-        if len(vertex[vStart]):
-            while vStart is not None:
-                vLast = vStart
-                edges = vertex[vStart]
-                if len(edges) > 0:
-                    edge = edges[0]
-                    vStart = traverse(vStart, edge, we)
-                else:
-                    vStart = None
-            wires.append(we)
-        if len(vertex[vFirst]) == 0:
-            knots = [v for v in knots if v != vFirst]
-        if len(vertex[vLast]) == 0:
-            knots = [v for v in knots if v != vLast]
+        while vStart is not None:
+            edges = vertex[vStart]
+            if edges:
+                edge = edges[0]
+                vStart = traverse(vStart, edge, we)
+            else:
+                vStart = None
+        wires.append(we)
+        if not vertex[vFirst]:
+            knot_queue.popleft()
     return wires
 
 
 def _sortVoronoiWires(wires, start=FreeCAD.Vector(0, 0, 0)):
-    def closestTo(start, point):
+    n = len(wires)
+    if n <= 1:
+        return list(wires)
+
+    begin_pts = [w[0].Vertices[0].toPoint() for w in wires]
+    end_pts = [w[-1].Vertices[1].toPoint() for w in wires]
+
+    try:
+        import numpy as np
+        from scipy.spatial import cKDTree
+    except ImportError:
+        np = None
+        cKDTree = None
+
+    if np is not None:
+        # Store both endpoints of every wire: 0..n-1 = begin, n..2n-1 = end
+        all_pts = np.empty((2 * n, 3), dtype=np.float64)
+        for i in range(n):
+            bp = begin_pts[i]
+            ep = end_pts[i]
+            all_pts[i, 0], all_pts[i, 1], all_pts[i, 2] = bp.x, bp.y, bp.z
+            all_pts[n + i, 0], all_pts[n + i, 1], all_pts[n + i, 2] = ep.x, ep.y, ep.z
+
+        alive = np.ones(n, dtype=bool)
+        cur = np.array([start.x, start.y, start.z], dtype=np.float64)
+        result = []
+
+        use_tree = cKDTree is not None and n >= 64
+        if use_tree:
+            tree_wire_ids = np.concatenate([np.arange(n, dtype=np.int64), np.arange(n, dtype=np.int64)])
+            tree_is_end = np.concatenate([np.zeros(n, dtype=bool), np.ones(n, dtype=bool)])
+            tree = cKDTree(all_pts)
+            dead_wires = 0
+
+        for step in range(n):
+            remaining = n - step
+            if not use_tree or remaining <= 32:
+                rem = np.flatnonzero(alive)
+                db = np.sum((all_pts[rem] - cur) ** 2, axis=1)
+                de = np.sum((all_pts[n + rem] - cur) ** 2, axis=1)
+                ib = int(np.argmin(db))
+                ie = int(np.argmin(de))
+                if db[ib] < de[ie]:
+                    chosen = int(rem[ib])
+                    use_reversed = False
+                else:
+                    chosen = int(rem[ie])
+                    use_reversed = True
+            else:
+                if dead_wires * 2 >= (len(tree_wire_ids) // 2):
+                    rem = np.flatnonzero(alive)
+                    pts_sub = np.vstack([all_pts[rem], all_pts[n + rem]])
+                    tree_wire_ids = np.concatenate([rem, rem])
+                    tree_is_end = np.concatenate(
+                        [np.zeros(len(rem), dtype=bool), np.ones(len(rem), dtype=bool)]
+                    )
+                    tree = cKDTree(pts_sub)
+                    dead_wires = 0
+                k_query = min(8, len(tree_wire_ids))
+                chosen = -1
+                use_reversed = False
+                while chosen < 0:
+                    dists, idxs = tree.query(cur, k=k_query)
+                    if k_query == 1:
+                        wi = int(tree_wire_ids[int(idxs)])
+                        if alive[wi]:
+                            chosen = wi
+                            use_reversed = bool(tree_is_end[int(idxs)])
+                    else:
+                        best_d = None
+                        for d_val, pos in zip(dists, idxs):
+                            wi = int(tree_wire_ids[int(pos)])
+                            if not alive[wi]:
+                                continue
+                            is_e = bool(tree_is_end[int(pos)])
+                            if best_d is None:
+                                best_d = d_val
+                                chosen = wi
+                                use_reversed = is_e
+                            elif d_val <= best_d + 1e-12:
+                                # Preserve original bLen < eLen tie-break (prefers end on equal dist)
+                                if is_e and not use_reversed:
+                                    chosen = wi
+                                    use_reversed = True
+                            else:
+                                break
+                    if chosen < 0:
+                        if k_query >= len(tree_wire_ids):
+                            rem = np.flatnonzero(alive)
+                            db = np.sum((all_pts[rem] - cur) ** 2, axis=1)
+                            de = np.sum((all_pts[n + rem] - cur) ** 2, axis=1)
+                            ib = int(np.argmin(db))
+                            ie = int(np.argmin(de))
+                            if db[ib] < de[ie]:
+                                chosen = int(rem[ib])
+                                use_reversed = False
+                            else:
+                                chosen = int(rem[ie])
+                                use_reversed = True
+                        else:
+                            k_query = min(k_query * 4, len(tree_wire_ids))
+
+            alive[chosen] = False
+            if use_tree:
+                dead_wires += 1
+            if not use_reversed:
+                result.append(wires[chosen])
+                cur = all_pts[n + chosen]
+            else:
+                result.append([e.Twin for e in reversed(wires[chosen])])
+                cur = all_pts[chosen]
+
+        return result
+
+    def closestTo(startPt, point):
         p = None
         length = None
         for i in point:
-            if length is None or length > start.distanceToPoint(point[i]):
-                length = start.distanceToPoint(point[i])
+            d = startPt.distanceToPoint(point[i])
+            if length is None or length > d:
+                length = d
                 p = i
         return (p, length)
 
-    begin = {}
-    end = {}
-
-    for i, w in enumerate(wires):
-        begin[i] = w[0].Vertices[0].toPoint()
-        end[i] = w[-1].Vertices[1].toPoint()
+    begin = {i: begin_pts[i] for i in range(n)}
+    end = {i: end_pts[i] for i in range(n)}
 
     result = []
     while begin:
