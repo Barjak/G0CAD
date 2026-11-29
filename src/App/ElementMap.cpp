@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifndef FC_DEBUG
 #include <random>
@@ -46,8 +47,30 @@ namespace Data
 // any shape sharing is lost. But again, we do want to keep separate shape files
 // because of partial loading. The same technique used here can be applied to
 // restore shape sharing.
+struct ElementMapHasherKey
+{
+    const ElementMap* map;
+    const ::App::StringHasher* hasher;
+
+    bool operator==(const ElementMapHasherKey& other) const = default;
+};
+
+struct ElementMapHasherKeyHash
+{
+    std::size_t operator()(const ElementMapHasherKey& key) const noexcept
+    {
+        std::size_t h1 = std::hash<const ElementMap*> {}(key.map);
+        std::size_t h2 = std::hash<const ::App::StringHasher*> {}(key.hasher);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+using BeforeSaveVisitedSet = std::unordered_set<ElementMapHasherKey, ElementMapHasherKeyHash>;
+
 static std::unordered_map<const ElementMap*, unsigned> _elementMapToId;
 static std::unordered_map<unsigned, ElementMapPtr> _idToElementMap;
+static BeforeSaveVisitedSet _beforeSaveVisited;
+static bool _inDocumentSave = false;
 
 static void appendSids(ElementIDRefs& out, const ElementIDRefs& sids)
 {
@@ -68,10 +91,14 @@ void ElementMap::init()
         ::App::GetApplication().signalStartSaveDocument.connect(
             [](const ::App::Document&, const std::string&) {
                 _elementMapToId.clear();
+                _beforeSaveVisited.clear();
+                _inDocumentSave = true;
             });
         ::App::GetApplication().signalFinishSaveDocument.connect(
             [](const ::App::Document&, const std::string&) {
                 _elementMapToId.clear();
+                _beforeSaveVisited.clear();
+                _inDocumentSave = false;
             });
         ::App::GetApplication().signalStartRestoreDocument.connect([](const ::App::Document&) {
             _idToElementMap.clear();
@@ -90,32 +117,53 @@ ElementMap::ElementMap()
 
 void ElementMap::beforeSave(const ::App::StringHasherRef& hasherRef) const
 {
-    unsigned& id = _elementMapToId[this];
-    if (id == 0U) {
-        id = _elementMapToId.size();
-    }
-    this->_id = id;
+    BeforeSaveVisitedSet localVisited;
+    BeforeSaveVisitedSet& visited = _inDocumentSave ? _beforeSaveVisited : localVisited;
+    const ::App::StringHasher* hasherPtr = static_cast<const ::App::StringHasher*>(hasherRef);
 
-    for (auto& indexedName : this->indexedNames) {
-        for (const MappedNameRef& mappedName : indexedName.second.names) {
-            for (const MappedNameRef* ref = &mappedName; ref; ref = ref->next.get()) {
-                for (const ::App::StringIDRef& sid : ref->sids) {
+    if (!visited.emplace(ElementMapHasherKey {this, hasherPtr}).second) {
+        return;
+    }
+
+    std::vector<const ElementMap*> stack;
+    stack.push_back(this);
+
+    while (!stack.empty()) {
+        const ElementMap* current = stack.back();
+        stack.pop_back();
+
+        unsigned& id = _elementMapToId[current];
+        if (id == 0U) {
+            id = _elementMapToId.size();
+        }
+        current->_id = id;
+
+        const std::size_t prevStackSize = stack.size();
+        for (auto& indexedName : current->indexedNames) {
+            for (const MappedNameRef& mappedName : indexedName.second.names) {
+                for (const MappedNameRef* ref = &mappedName; ref; ref = ref->next.get()) {
+                    for (const ::App::StringIDRef& sid : ref->sids) {
+                        if (sid.isFromSameHasher(hasherRef)) {
+                            sid.mark();
+                        }
+                    }
+                }
+            }
+            for (auto& childPair : indexedName.second.children) {
+                if (childPair.second.elementMap) {
+                    const ElementMap* childMap = childPair.second.elementMap.get();
+                    if (visited.emplace(ElementMapHasherKey {childMap, hasherPtr}).second) {
+                        stack.push_back(childMap);
+                    }
+                }
+                for (auto& sid : childPair.second.sids) {
                     if (sid.isFromSameHasher(hasherRef)) {
                         sid.mark();
                     }
                 }
             }
         }
-        for (auto& childPair : indexedName.second.children) {
-            if (childPair.second.elementMap) {
-                childPair.second.elementMap->beforeSave(hasherRef);
-            }
-            for (auto& sid : childPair.second.sids) {
-                if (sid.isFromSameHasher(hasherRef)) {
-                    sid.mark();
-                }
-            }
-        }
+        std::reverse(stack.begin() + static_cast<std::ptrdiff_t>(prevStackSize), stack.end());
     }
 }
 
