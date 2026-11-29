@@ -21,6 +21,7 @@
 
 from PySide.QtCore import QT_TRANSLATE_NOOP
 import FreeCAD
+import Part
 import Path
 import Path.Base.Util as PathUtil
 from Path.Base.Generator import linking
@@ -42,6 +43,85 @@ def _vstr(v):
     if v:
         return "(%.2f, %.2f, %.2f)" % (v.x, v.y, v.z)
     return "-"
+
+
+def _analyze_boundary_shape(boundary):
+    """Precompute overall 3D AABB and detect exact axis-aligned box boundaries."""
+    shapes = boundary if isinstance(boundary, (list, tuple)) else [boundary]
+    valid = [s for s in shapes if s is not None and not s.isNull()]
+    if not valid:
+        return None, False
+
+    bb0 = valid[0].BoundBox
+    xmin, xmax = bb0.XMin, bb0.XMax
+    ymin, ymax = bb0.YMin, bb0.YMax
+    zmin, zmax = bb0.ZMin, bb0.ZMax
+    for s in valid[1:]:
+        bb = s.BoundBox
+        if bb.XMin < xmin:
+            xmin = bb.XMin
+        if bb.XMax > xmax:
+            xmax = bb.XMax
+        if bb.YMin < ymin:
+            ymin = bb.YMin
+        if bb.YMax > ymax:
+            ymax = bb.YMax
+        if bb.ZMin < zmin:
+            zmin = bb.ZMin
+        if bb.ZMax > zmax:
+            zmax = bb.ZMax
+
+    bounds = (xmin, xmax, ymin, ymax, zmin, zmax)
+
+    is_aabox = False
+    if len(valid) == 1:
+        sh = valid[0]
+        dx = xmax - xmin
+        dy = ymax - ymin
+        dz = zmax - zmin
+        if (
+            dx > 1e-9
+            and dy > 1e-9
+            and dz > 1e-9
+            and len(sh.Solids) == 1
+            and len(sh.Faces) == 6
+            and all(isinstance(f.Surface, Part.Plane) for f in sh.Faces)
+        ):
+            bb_vol = dx * dy * dz
+            if abs(sh.Volume - bb_vol) <= 1e-7 * bb_vol:
+                is_aabox = True
+
+    return bounds, is_aabox
+
+
+def _liang_barsky_3d(x0, y0, z0, dx, dy, dz, xmin, xmax, ymin, ymax, zmin, zmax):
+    """Exact 3D Liang-Barsky segment-vs-AABB clip. Returns (hit, t0, t1) in [0, 1]."""
+    t0 = 0.0
+    t1 = 1.0
+    for p, q in (
+        (-dx, x0 - xmin),
+        (dx, xmax - x0),
+        (-dy, y0 - ymin),
+        (dy, ymax - y0),
+        (-dz, z0 - zmin),
+        (dz, zmax - z0),
+    ):
+        if p == 0.0:
+            if q < 0.0:
+                return False, 0.0, 0.0
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False, 0.0, 0.0
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False, 0.0, 0.0
+                if r < t1:
+                    t1 = r
+    return True, t0, t1
 
 
 class DressupPathBoundary(object):
@@ -287,6 +367,17 @@ class PathBoundary:
         self.startDepth = startDepth.Value if startDepth is not None else self.safeHeight
         self.strG0ZclearanceHeight = Path.Command("G0", {"Z": self.clearanceHeight})
 
+        b_bounds, is_aabox = _analyze_boundary_shape(self.boundary)
+        straight_cmds = (
+            set(Path.Geom.CmdMoveStraight)
+            | set(Path.Geom.CmdMoveRapid)
+            | set(Path.Geom.CmdMoveDrill)
+        )
+        drill_cmds = set(Path.Geom.CmdMoveDrill)
+        move_all = set(Path.Geom.CmdMoveAll)
+        tol_face = 1e-5
+        tol_len = 1e-6
+
         cmd = path.Commands[0]
         pos = cmd.Placement.Base  # bogus m/c position to create first edge
         bogusX = True  # true for start moves, than position X not defined
@@ -294,7 +385,7 @@ class PathBoundary:
         commands = [cmd]
         lastExit = None
         for cmd in path.Commands[1:]:
-            if cmd.Name not in Path.Geom.CmdMoveAll:
+            if cmd.Name not in move_all:
                 Path.Log.track("no-move", cmd)
                 commands.append(cmd)
                 continue
@@ -309,24 +400,151 @@ class PathBoundary:
                 lastExit = None
                 continue
 
-            # convert cmd to edge
-            edge = Path.Geom.edgeForCmd(cmd, pos)
-            if not edge:
-                # skip cmd with zero move
-                continue
+            # Fast analytic classification / clipping before invoking 3D OCCT booleans
+            fast_state = None  # "in", "out", "clipped", or None (fallback to OCCT)
+            inside = None
+            outside = None
 
-            inside = edge.common(self.boundary).Edges
-            outside = edge.cut(self.boundary).Edges
-            if not self.inside:
-                inside, outside = outside, inside
+            if b_bounds is not None and cmd.Name in straight_cmds:
+                end_pt = Path.Geom.commandEndPoint(cmd, pos)
+                if Path.Geom.pointsCoincide(pos, end_pt):
+                    # skip cmd with zero move
+                    continue
+                bxmin, bxmax, bymin, bymax, bzmin, bzmax = b_bounds
+                x0, y0, z0 = pos.x, pos.y, pos.z
+                x1, y1, z1 = end_pt.x, end_pt.y, end_pt.z
+                dx = x1 - x0
+                dy = y1 - y0
+                dz = z1 - z0
 
-            if cmd.Name in Path.Geom.CmdMoveDrill:
+                # 1) Strict AABB disjointness check (valid for any boundary shape)
+                if (
+                    (x0 < bxmin - tol_face and x1 < bxmin - tol_face)
+                    or (x0 > bxmax + tol_face and x1 > bxmax + tol_face)
+                    or (y0 < bymin - tol_face and y1 < bymin - tol_face)
+                    or (y0 > bymax + tol_face and y1 > bymax + tol_face)
+                    or (z0 < bzmin - tol_face and z1 < bzmin - tol_face)
+                    or (z0 > bzmax + tol_face and z1 > bzmax + tol_face)
+                ):
+                    fast_state = "out"
+                else:
+                    hit_exp, _, _ = _liang_barsky_3d(
+                        x0,
+                        y0,
+                        z0,
+                        dx,
+                        dy,
+                        dz,
+                        bxmin - tol_face,
+                        bxmax + tol_face,
+                        bymin - tol_face,
+                        bymax + tol_face,
+                        bzmin - tol_face,
+                        bzmax + tol_face,
+                    )
+                    if not hit_exp:
+                        fast_state = "out"
+                    elif is_aabox:
+                        # 2) Exact analytic box classification / Liang-Barsky clipping
+                        if (
+                            bxmin + tol_face <= x0 <= bxmax - tol_face
+                            and bxmin + tol_face <= x1 <= bxmax - tol_face
+                            and bymin + tol_face <= y0 <= bymax - tol_face
+                            and bymin + tol_face <= y1 <= bymax - tol_face
+                            and bzmin + tol_face <= z0 <= bzmax - tol_face
+                            and bzmin + tol_face <= z1 <= bzmax - tol_face
+                        ):
+                            fast_state = "in"
+                        else:
+                            # Fall back to OCCT only for segments coplanar with a box face
+                            coplanar = (
+                                (abs(dx) <= tol_face and (abs(x0 - bxmin) <= tol_face or abs(x0 - bxmax) <= tol_face))
+                                or (abs(dy) <= tol_face and (abs(y0 - bymin) <= tol_face or abs(y0 - bymax) <= tol_face))
+                                or (abs(dz) <= tol_face and (abs(z0 - bzmin) <= tol_face or abs(z0 - bzmax) <= tol_face))
+                            )
+                            if not coplanar:
+                                hit, t0, t1 = _liang_barsky_3d(
+                                    x0, y0, z0, dx, dy, dz, bxmin, bxmax, bymin, bymax, bzmin, bzmax
+                                )
+                                seg_len = (dx * dx + dy * dy + dz * dz) ** 0.5
+                                if not hit or (t1 - t0) * seg_len <= tol_len:
+                                    # Avoid grazing-corner ambiguity within tol_face
+                                    if not hit:
+                                        fast_state = "out"
+                                elif t0 * seg_len <= tol_len and (1.0 - t1) * seg_len <= tol_len:
+                                    fast_state = "in"
+                                else:
+                                    p_enter = FreeCAD.Vector(x0 + t0 * dx, y0 + t0 * dy, z0 + t0 * dz)
+                                    p_exit = FreeCAD.Vector(x0 + t1 * dx, y0 + t1 * dy, z0 + t1 * dz)
+                                    inside = [Part.makeLine(p_enter, p_exit)]
+                                    outside = []
+                                    if t0 * seg_len > tol_len:
+                                        outside.append(Part.makeLine(pos, p_enter))
+                                    if (1.0 - t1) * seg_len > tol_len:
+                                        outside.append(Part.makeLine(p_exit, end_pt))
+                                    fast_state = "clipped"
+
+            if fast_state is None:
+                # convert cmd to edge
+                edge = Path.Geom.edgeForCmd(cmd, pos)
+                if not edge:
+                    # skip cmd with zero move
+                    continue
+
+                if b_bounds is not None:
+                    bxmin, bxmax, bymin, bymax, bzmin, bzmax = b_bounds
+                    ebb = edge.BoundBox
+                    if (
+                        ebb.XMax < bxmin - tol_face
+                        or ebb.XMin > bxmax + tol_face
+                        or ebb.YMax < bymin - tol_face
+                        or ebb.YMin > bymax + tol_face
+                        or ebb.ZMax < bzmin - tol_face
+                        or ebb.ZMin > bzmax + tol_face
+                    ):
+                        fast_state = "out"
+                    elif (
+                        is_aabox
+                        and ebb.XMin >= bxmin + tol_face
+                        and ebb.XMax <= bxmax - tol_face
+                        and ebb.YMin >= bymin + tol_face
+                        and ebb.YMax <= bymax - tol_face
+                        and ebb.ZMin >= bzmin + tol_face
+                        and ebb.ZMax <= bzmax - tol_face
+                    ):
+                        fast_state = "in"
+
+                if fast_state is None:
+                    inside = edge.common(self.boundary).Edges
+                    if not inside:
+                        outside = [edge]
+                    else:
+                        in_len = sum(e.Length for e in inside)
+                        edge_len = edge.Length
+                        if abs(in_len - edge_len) <= tol_len * max(1.0, edge_len):
+                            outside = []
+                        else:
+                            outside = edge.cut(self.boundary).Edges
+
+            if fast_state == "in":
+                fully_included = self.inside
+                fully_excluded = not self.inside
+            elif fast_state == "out":
+                fully_included = not self.inside
+                fully_excluded = self.inside
+            else:
+                if not self.inside:
+                    inside, outside = outside, inside
+                fully_included = bool(inside) and not outside
+                fully_excluded = (not inside) and bool(outside)
+
+            if cmd.Name in drill_cmds:
                 # process cmd G73, G81, G82, G83, G85
-                if inside and not outside:
+                if fully_included:
                     commands.append(cmd)
                 continue
 
-            if inside and not outside:
+            if fully_included:
                 # cmd fully included by boundary
                 Path.Log.track(_vstr(pos), _vstr(lastExit), " + ", cmd)
                 if lastExit:
@@ -338,7 +556,7 @@ class PathBoundary:
                 pos = Path.Geom.commandEndPoint(cmd, pos)
                 continue
 
-            if not inside and outside:
+            if fully_excluded:
                 # cmd fully excluded by boundary
                 Path.Log.track(_vstr(pos), _vstr(lastExit), " - ", cmd)
                 if not lastExit:
