@@ -50,6 +50,8 @@
 #include <iostream>
 #include <limits>
 #include <numbers>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <Base/Tools.h>
@@ -4752,6 +4754,144 @@ void System::undoSolution()
     restoreReference();
 }
 
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+namespace
+{
+// For a ColMajor upper-triangular sparse factor R (rows x cols) with full-rank leading
+// rank x rank block R1, compute the nonzero rows (|val| > 1e-10) of
+//   (D1 * R1^{-1} * R2)(:, j - rank)
+// for each dependent column j in [rank, cols), where D1 = diag(R1).
+// Uses Gilbert-Peierls sparse reach (DFS postorder on the DAG col -> row < col)
+// and sparse back-substitution so total work is proportional to nonzero flops only.
+template<typename Callback>
+void extractSparseDependentRows(
+    const Eigen::SparseMatrix<double>& R,
+    int rank,
+    int cols,
+    Callback&& onColumn
+)
+{
+    if (cols <= rank) {
+        return;
+    }
+
+    std::vector<int> nonzeroRows;
+    if (rank <= 0) {
+        for (int j = 0; j < cols; ++j) {
+            onColumn(j, nonzeroRows);
+        }
+        return;
+    }
+
+    std::vector<double> diag(static_cast<size_t>(rank), 0.0);
+    for (int col = 0; col < rank; ++col) {
+        for (Eigen::SparseMatrix<double>::InnerIterator it(R, col); it; ++it) {
+            if (it.row() == col) {
+                diag[static_cast<size_t>(col)] = it.value();
+                break;
+            }
+        }
+    }
+
+    std::vector<double> x(static_cast<size_t>(rank), 0.0);
+    std::vector<int> mark(static_cast<size_t>(rank), 0);
+    std::vector<int> roots;
+    std::vector<int> dfsStack;
+    std::vector<int> postorder;
+    int curMark = 0;
+
+    for (int j = rank; j < cols; ++j) {
+        if (curMark > std::numeric_limits<int>::max() - 4) {
+            std::fill(mark.begin(), mark.end(), 0);
+            curMark = 0;
+        }
+        const int rhsMark = curMark + 1;
+        const int dfsMark = curMark + 2;
+        curMark += 2;
+
+        roots.clear();
+        postorder.clear();
+
+        for (Eigen::SparseMatrix<double>::InnerIterator it(R, j); it; ++it) {
+            int r = static_cast<int>(it.row());
+            if (r < rank && it.value() != 0.0) {
+                x[static_cast<size_t>(r)] = it.value();
+                mark[static_cast<size_t>(r)] = rhsMark;
+                roots.push_back(r);
+            }
+        }
+
+        // Compute reverse-topological postorder on the strict DAG (col -> row < col)
+        for (int root : roots) {
+            if (mark[static_cast<size_t>(root)] == dfsMark) {
+                continue;
+            }
+            mark[static_cast<size_t>(root)] = dfsMark;
+            dfsStack.clear();
+            dfsStack.push_back(~root);
+            dfsStack.push_back(root);
+
+            while (!dfsStack.empty()) {
+                int u = dfsStack.back();
+                dfsStack.pop_back();
+                if (u < 0) {
+                    postorder.push_back(~u);
+                    continue;
+                }
+                for (Eigen::SparseMatrix<double>::InnerIterator it(R, u); it; ++it) {
+                    int v = static_cast<int>(it.row());
+                    if (v < u && it.value() != 0.0 && mark[static_cast<size_t>(v)] < dfsMark) {
+                        if (mark[static_cast<size_t>(v)] < rhsMark) {
+                            x[static_cast<size_t>(v)] = 0.0;
+                        }
+                        mark[static_cast<size_t>(v)] = dfsMark;
+                        dfsStack.push_back(~v);
+                        dfsStack.push_back(v);
+                    }
+                }
+            }
+        }
+
+        // Back-substitute along topological order (reverse postorder):
+        // x[col] equals (D1 * R1^{-1} * R2)(col, j - rank) directly.
+        nonzeroRows.clear();
+        for (auto rit = postorder.rbegin(); rit != postorder.rend(); ++rit) {
+            int col = *rit;
+            double val = x[static_cast<size_t>(col)];
+            if (std::fabs(val) > 1e-10) {
+                nonzeroRows.push_back(col);
+            }
+            double d = diag[static_cast<size_t>(col)];
+            if (val != 0.0 && d != 0.0) {
+                double y = val / d;
+                for (Eigen::SparseMatrix<double>::InnerIterator it(R, col); it; ++it) {
+                    int row = static_cast<int>(it.row());
+                    if (row < col && it.value() != 0.0) {
+                        x[static_cast<size_t>(row)] -= y * it.value();
+                    }
+                }
+            }
+        }
+
+        std::sort(nonzeroRows.begin(), nonzeroRows.end());
+        onColumn(j - rank, nonzeroRows);
+    }
+}
+}  // namespace
+#endif
+
+void System::buildDiagnoseParamList(GCS::VEC_pD& pdiagnoselist) const
+{
+    pdiagnoselist.clear();
+    pdiagnoselist.reserve(plist.size());
+    std::unordered_set<double*> drivenSet(pdrivenlist.begin(), pdrivenlist.end());
+    for (double* param : plist) {
+        if (drivenSet.find(param) == drivenSet.end()) {
+            pdiagnoselist.push_back(param);
+        }
+    }
+}
+
 void System::makeReducedJacobian(
     Eigen::MatrixXd& J,
     std::map<int, int>& jacobianconstraintmap,
@@ -4759,15 +4899,15 @@ void System::makeReducedJacobian(
     std::map<int, int>& tagmultiplicity
 )
 {
-    // construct specific parameter list for diagonose ignoring driven constraint parameters
-    for (int j = 0; j < int(plist.size()); j++) {
-        auto result1 = std::ranges::find(pdrivenlist, plist[j]);
-
-        if (result1 == std::end(pdrivenlist)) {
-            pdiagnoselist.push_back(plist[j]);
-        }
+    if (pdiagnoselist.empty()) {
+        buildDiagnoseParamList(pdiagnoselist);
     }
 
+    std::unordered_map<double*, int> paramCol;
+    paramCol.reserve(pdiagnoselist.size());
+    for (int j = 0; j < static_cast<int>(pdiagnoselist.size()); ++j) {
+        paramCol.emplace(pdiagnoselist[j], j);
+    }
 
     J = Eigen::MatrixXd::Zero(clist.size(), pdiagnoselist.size());
 
@@ -4777,9 +4917,15 @@ void System::makeReducedJacobian(
         constr->revertParams();
         ++allcount;
         if (constr->getTag() >= 0 && constr->isDriving()) {
-            jacobianconstraintcount++;
-            for (int j = 0; j < int(pdiagnoselist.size()); j++) {
-                J(jacobianconstraintcount - 1, j) = constr->grad(pdiagnoselist[j]);
+            const int row = jacobianconstraintcount++;
+            auto itParams = c2p.find(constr);
+            if (itParams != c2p.end()) {
+                for (double* param : itParams->second) {
+                    auto itCol = paramCol.find(param);
+                    if (itCol != paramCol.end()) {
+                        J(row, itCol->second) = constr->grad(param);
+                    }
+                }
             }
 
             // parallel processing: create tag multiplicity map
@@ -4790,7 +4936,7 @@ void System::makeReducedJacobian(
                 tagmultiplicity[constr->getTag()]++;
             }
 
-            jacobianconstraintmap[jacobianconstraintcount - 1] = allcount - 1;
+            jacobianconstraintmap[row] = allcount - 1;
         }
     }
 
@@ -4798,6 +4944,78 @@ void System::makeReducedJacobian(
         J.resize(0, 0);
     }
 }
+
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+void System::makeReducedSparseJacobian(
+    Eigen::SparseMatrix<double>& SJ,
+    std::map<int, int>& jacobianconstraintmap,
+    GCS::VEC_pD& pdiagnoselist,
+    std::map<int, int>& tagmultiplicity
+)
+{
+    if (pdiagnoselist.empty()) {
+        buildDiagnoseParamList(pdiagnoselist);
+    }
+
+    std::unordered_map<double*, int> paramCol;
+    paramCol.reserve(pdiagnoselist.size());
+    for (int j = 0; j < static_cast<int>(pdiagnoselist.size()); ++j) {
+        paramCol.emplace(pdiagnoselist[j], j);
+    }
+
+    std::vector<Eigen::Triplet<double>> triplets;
+    triplets.reserve(clist.size() * 4);
+    std::vector<int> rowCols;
+
+    int jacobianconstraintcount = 0;
+    int allcount = 0;
+    for (auto& constr : clist) {
+        constr->revertParams();
+        ++allcount;
+        if (constr->getTag() >= 0 && constr->isDriving()) {
+            const int row = jacobianconstraintcount++;
+            auto itParams = c2p.find(constr);
+            if (itParams != c2p.end()) {
+                rowCols.clear();
+                for (double* param : itParams->second) {
+                    auto itCol = paramCol.find(param);
+                    if (itCol != paramCol.end()) {
+                        rowCols.push_back(itCol->second);
+                    }
+                }
+                if (rowCols.size() > 1) {
+                    std::sort(rowCols.begin(), rowCols.end());
+                    rowCols.erase(std::unique(rowCols.begin(), rowCols.end()), rowCols.end());
+                }
+                for (int col : rowCols) {
+                    double g = constr->grad(pdiagnoselist[col]);
+                    if (g != 0.0) {
+                        triplets.emplace_back(row, col, g);
+                    }
+                }
+            }
+
+            if (tagmultiplicity.find(constr->getTag()) == tagmultiplicity.end()) {
+                tagmultiplicity[constr->getTag()] = 0;
+            }
+            else {
+                tagmultiplicity[constr->getTag()]++;
+            }
+
+            jacobianconstraintmap[row] = allcount - 1;
+        }
+    }
+
+    if (jacobianconstraintcount == 0) {
+        SJ.resize(0, 0);
+    }
+    else {
+        SJ.resize(jacobianconstraintcount, static_cast<int>(pdiagnoselist.size()));
+        SJ.setFromTriplets(triplets.begin(), triplets.end());
+        SJ.makeCompressed();
+    }
+}
+#endif
 
 int System::diagnose(Algorithm alg)
 {
@@ -4843,15 +5061,6 @@ int System::diagnose(Algorithm alg)
     redundantTags.clear();
     partiallyRedundantTags.clear();
 
-    // This QR diagnosis uses a reduced Jacobian matrix to calculate the rank of the system
-    // and identify conflicting and redundant constraints.
-    //
-    // reduced Jacobian matrix
-    // The Jacobian has been reduced to:
-    // 1. only contain driving constraints, but keep a full size (zero padded).
-    // 2. remove the parameters of the values of driven constraints.
-    Eigen::MatrixXd J;
-
     // maps the index of the rows of the reduced jacobian matrix (solver constraints) to
     // the index those constraints would have in a full size Jacobian matrix
     std::map<int, int> jacobianconstraintmap;
@@ -4865,7 +5074,7 @@ int System::diagnose(Algorithm alg)
     // like 0 and -1.
     std::map<int, int> tagmultiplicity;
 
-    makeReducedJacobian(J, jacobianconstraintmap, pdiagnoselist, tagmultiplicity);
+    buildDiagnoseParamList(pdiagnoselist);
 
     // this function will exit with a diagnosis and, unless overridden by functions below, with full
     // DoFs
@@ -4881,50 +5090,6 @@ int System::diagnose(Algorithm alg)
         qrAlgorithm = dofs < autoQRThreshold ? EigenDenseQR : EigenSparseQR;
     }
 
-    // There is a legacy decision to use QR decomposition. I (abdullah) do not know all the
-    // consideration taken in that decisions. I see that:
-    // - QR decomposition is able to provide information about the rank and
-    // redundant/conflicting
-    //   constraints
-    // - The QR decomposition of J and the QR decomposition of the transpose of J are unrelated
-    //   (for reasons see below):
-    //   https://mathoverflow.net/questions/338729/translate-between-qr-decomposition-of-a-and-a-transpose
-    // - QR is cheaper than a SVD decomposition
-    // - QR is more expensive than a rank revealing LU factorization
-    // - QR is less stable than SVD with respect to rank
-    // - It is unclear whether it is possible to obtain information about redundancy with SVD
-    // and LU
-
-    // Given this legacy decision, the following is observed:
-    // - A = QR decomposition can be used for the diagonise of dependency of the "columns" of A.
-    // the reason is that matrix R is upper triangular with columns of A showing the
-    // dependencies.
-    // - The same does not apply to the "rows".
-    // - For this reason, to enable a full diagnose of constraints, a QR decomposition must be
-    // done
-    //   on the transpose of the Jacobian matrix (J), this is JT.
-
-    // Eigen capabilities:
-    // - If Eigen full pivoting QR decomposition is used, it is possible to track the rows of JT
-    //   during the decomposition. This can be leveraged to identify a set of independent rows
-    //   of JT (geometry) that form a rank N basis. However, because the R matrix is of the JT
-    //   decomposition and not the J decomposition, it is not possible to reduce the system to
-    //   identify exactly which rows are dependent.
-    // - The effect is that it provides a set of parameters of geometry that are not constraint,
-    //   but it does not identify ALL geometries that are not fixed.
-    // - If SpareQR is used, then it is not possible to track the rows of JT during
-    // decomposition.
-    //   I do not know if it is still possible to obtain geometry information at all from
-    //   SparseQR. After several years these questions remain open:
-    //      https://stackoverflow.com/questions/49009771/getting-rows-transpositions-with-sparse-qr
-    //      https://forum.kde.org/viewtopic.php?f=74&t=151239
-    //
-    // Implementation below:
-    //
-    // Two QR decompositions are used below. One for diagnosis of constraints and a second one
-    // for diagnosis of parameters, i.e. to identify whether the parameter is fully constraint
-    // (independent) or not (i.e. it is dependent).
-
     // QR decomposition method selection: SparseQR vs DenseQR
 
 #ifndef EIGEN_SPARSEQR_COMPATIBLE
@@ -4937,39 +5102,26 @@ int System::diagnose(Algorithm alg)
     }
 #endif
 
-    if (J.rows() == 0) {
-        return dofs;
-    }
-
-    // From here on, presuming `J.rows() > 0`.
-    emptyDiagnoseMatrix = false;
-
     if (qrAlgorithm == EigenDenseQR) {
 #ifdef PROFILE_DIAGNOSE
         Base::TimeElapsed DenseQR_start_time;
 #endif
+        Eigen::MatrixXd J;
+        makeReducedJacobian(J, jacobianconstraintmap, pdiagnoselist, tagmultiplicity);
+        if (J.rows() == 0) {
+            return dofs;
+        }
+        emptyDiagnoseMatrix = false;
 
         int rank = 0;  // rank is not cheap to retrieve from qrJT in DenseQR
         Eigen::MatrixXd R;
         Eigen::FullPivHouseholderQR<Eigen::MatrixXd> qrJT;
-        // Here we give the system the possibility to run the two QR decompositions in parallel,
-        // depending on the load of the system so we are using the default std::launch::async |
-        // std::launch::deferred policy, as nobody better than the system nows if it can run the
-        // task in parallel or is oversubscribed and should deferred it. Care to wait() for the
-        // future before any prospective detection of conflicting/redundant, because the
-        // redundant solve modifies pdiagnoselist and it would NOT be thread-safe. Care to call
-        // the thread with silent=true, unless the present thread does not use Base::Console, or
-        // the launch policy is set to std::launch::deferred policy, as it is not thread-safe to
-        // use them in both at the same time.
-        //
-        // identifyDependentParametersDenseQR(J, jacobianconstraintmap, pdiagnoselist, true)
-        //
         auto fut = std::async(
             &System::identifyDependentParametersDenseQR,
             this,
-            J,
-            jacobianconstraintmap,
-            pdiagnoselist,
+            std::cref(J),
+            std::cref(jacobianconstraintmap),
+            std::cref(pdiagnoselist),
             true
         );
 
@@ -4978,13 +5130,7 @@ int System::diagnose(Algorithm alg)
         int paramsNum = qrJT.rows();
         int constrNum = qrJT.cols();
 
-        // This function is legacy code that was used to obtain partial geometry dependency
-        // information from a SINGLE Dense QR decomposition. I am reluctant to remove it from
-        // here until everything new is well tested.
-        // identifyDependentGeometryParametersInTransposedJacobianDenseQRDecomposition( qrJT,
-        // pdiagnoselist, paramsNum, rank);
-
-        fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        fut.wait();
 
         dofs = paramsNum - rank;  // unless overconstraint, which will be overridden below
 
@@ -5022,41 +5168,28 @@ int System::diagnose(Algorithm alg)
 # ifdef PROFILE_DIAGNOSE
         Base::TimeElapsed SparseQR_start_time;
 # endif
+        Eigen::SparseMatrix<double> SJ;
+        makeReducedSparseJacobian(SJ, jacobianconstraintmap, pdiagnoselist, tagmultiplicity);
+        if (SJ.rows() == 0) {
+            return dofs;
+        }
+        emptyDiagnoseMatrix = false;
+
         int rank = 0;
-        Eigen::MatrixXd R;
         Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::COLAMDOrdering<int>> SqrJT;
-        // Here we give the system the possibility to run the two QR decompositions in parallel,
-        // depending on the load of the system so we are using the default std::launch::async |
-        // std::launch::deferred policy, as nobody better than the system nows if it can run the
-        // task in parallel or is oversubscribed and should deferred it. Care to wait() for the
-        // future before any prospective detection of conflicting/redundant, because the
-        // redundant solve modifies pdiagnoselist and it would NOT be thread-safe. Care to call
-        // the thread with silent=true, unless the present thread does not use Base::Console, or
-        // the launch policy is set to std::launch::deferred policy, as it is not thread-safe to
-        // use them in both at the same time.
-        //
-        // identifyDependentParametersSparseQR(J, jacobianconstraintmap, pdiagnoselist, true)
-        //
-        // Debug:
-        // auto fut =
-        // std::async(std::launch::deferred,&System::identifyDependentParametersSparseQR, this,
-        // J, jacobianconstraintmap, pdiagnoselist, false);
         auto fut = std::async(
             &System::identifyDependentParametersSparseQR,
             this,
-            J,
-            jacobianconstraintmap,
-            pdiagnoselist,
+            std::cref(SJ),
+            std::cref(pdiagnoselist),
             /*silent=*/true
         );
 
         makeSparseQRDecomposition(
-            J,
-            jacobianconstraintmap,
+            SJ,
             SqrJT,
             rank,
-            R,
-            /*transposed=*/true,
+            /*transposeJ=*/true,
             /*silent=*/false
         );
 
@@ -5069,17 +5202,31 @@ int System::diagnose(Algorithm alg)
 
         // Detecting conflicting or redundant constraints
         if (constrNum > rank) {
-            int nonredundantconstrNum;
+            std::vector<std::vector<Constraint*>> conflictGroups(constrNum - rank);
+            const auto& colPerm = SqrJT.colsPermutation().indices();
+            extractSparseDependentRows(
+                SqrJT.matrixR(),
+                rank,
+                constrNum,
+                [&](int groupIdx, const std::vector<int>& rows) {
+                    auto& group = conflictGroups[static_cast<size_t>(groupIdx)];
+                    group.reserve(rows.size() + 1);
+                    for (int row : rows) {
+                        int origCol = colPerm[row];
+                        group.push_back(clist[jacobianconstraintmap.at(origCol)]);
+                    }
+                    int origCol = colPerm[rank + groupIdx];
+                    group.push_back(clist[jacobianconstraintmap.at(origCol)]);
+                }
+            );
 
-            identifyConflictingRedundantConstraints(
+            int nonredundantconstrNum;
+            resolveConflictGroups(
                 alg,
-                SqrJT,
-                jacobianconstraintmap,
                 tagmultiplicity,
                 pdiagnoselist,
-                R,
+                conflictGroups,
                 constrNum,
-                rank,
                 nonredundantconstrNum
             );
 
@@ -5184,98 +5331,39 @@ void System::makeDenseQRDecomposition(
 
 #ifdef EIGEN_SPARSEQR_COMPATIBLE
 void System::makeSparseQRDecomposition(
-    const Eigen::MatrixXd& J,
-    const std::map<int, int>& jacobianconstraintmap,
+    const Eigen::SparseMatrix<double>& SJ,
     Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::COLAMDOrdering<int>>& SqrJT,
     int& rank,
-    Eigen::MatrixXd& R,
     bool transposeJ,
     bool silent
 )
 {
-
-    Eigen::SparseMatrix<double> SJ;
-
-    // this creation is not optimized (done using triplets)
-    // however the time this takes is negligible compared to the
-    // time the QR decomposition itself takes
-    SJ = J.sparseView();
-    SJ.makeCompressed();
-
-# ifdef _GCS_DEBUG
-    if (!silent) {
-        SolverReportingManager::Manager().LogMatrix("J", J);
-    }
-# endif
-
-# ifdef _GCS_DEBUG_SOLVER_JACOBIAN_QR_DECOMPOSITION_TRIANGULAR_MATRIX
-    Eigen::MatrixXd Q;   // Obtaining the Q matrix with Sparse QR is buggy, see comments below
-    Eigen::MatrixXd R2;  // Intended for a trapezoidal matrix, where R is the top triangular matrix
-                         // of the R2 trapezoidal matrix
-# endif
-
-    // For a transposed J SJG rows are paramsNum and cols are constrNum
-    // For a non-transposed J SJG rows are constrNum and cols are paramsNum
     int rowsNum = 0;
     int colsNum = 0;
 
-    if (SJ.rows() > 0) {
-        Eigen::SparseMatrix<double> SJG;
+    if (SJ.rows() > 0 && SJ.cols() > 0) {
         if (transposeJ) {
-            SJG = SJ.topRows(jacobianconstraintmap.size()).transpose();
-        }
-        else {
-            SJG = SJ.topRows(jacobianconstraintmap.size());
-        }
-
-        if (SJG.rows() > 0 && SJG.cols() > 0) {
+            Eigen::SparseMatrix<double> SJG = SJ.transpose();
+            SJG.makeCompressed();
             SqrJT.compute(SJG);
-// Do not ask for Q Matrix!!
-// At Eigen 3.2 still has a bug that this only works for square matrices
-// if enabled it will crash
-# ifdef SPARSE_Q_MATRIX
-            Q = SqrJT.matrixQ();
-// Q = QS;
-# endif
-
-            rowsNum = SqrJT.rows();
-            colsNum = SqrJT.cols();
-            SqrJT.setPivotThreshold(qrpivotThreshold);
-            rank = SqrJT.rank();
-
-            if (colsNum >= rowsNum) {
-                R = SqrJT.matrixR().triangularView<Eigen::Upper>();
-            }
-            else {
-                R = SqrJT.matrixR().topRows(colsNum).triangularView<Eigen::Upper>();
-            }
-
-# ifdef _GCS_DEBUG_SOLVER_JACOBIAN_QR_DECOMPOSITION_TRIANGULAR_MATRIX
-            R2 = SqrJT.matrixR();
-# endif
         }
         else {
-            rowsNum = SJG.rows();
-            colsNum = SJG.cols();
+            SqrJT.compute(SJ);
         }
+
+        rowsNum = SqrJT.rows();
+        colsNum = SqrJT.cols();
+        SqrJT.setPivotThreshold(qrpivotThreshold);
+        rank = SqrJT.rank();
+    }
+    else {
+        rowsNum = transposeJ ? static_cast<int>(SJ.cols()) : static_cast<int>(SJ.rows());
+        colsNum = transposeJ ? static_cast<int>(SJ.rows()) : static_cast<int>(SJ.cols());
     }
 
     if (debugMode == IterationLevel && !silent) {
         SolverReportingManager::Manager().LogQRSystemInformation(*this, rowsNum, colsNum, rank);
     }
-
-# ifdef _GCS_DEBUG_SOLVER_JACOBIAN_QR_DECOMPOSITION_TRIANGULAR_MATRIX
-    if (J.rows() > 0 && !silent) {
-
-        SolverReportingManager::Manager().LogMatrix("R", R);
-
-        SolverReportingManager::Manager().LogMatrix("R2", R2);
-
-#  ifdef SPARSE_Q_MATRIX
-        SolverReportingManager::Manager().LogMatrix("Q", Q);
-#  endif
-    }
-# endif  //_GCS_DEBUG_SOLVER_JACOBIAN_QR_DECOMPOSITION_TRIANGULAR_MATRIX
 }
 #endif  // EIGEN_SPARSEQR_COMPATIBLE
 
@@ -5298,28 +5386,49 @@ void System::identifyDependentParametersDenseQR(
 
 #ifdef EIGEN_SPARSEQR_COMPATIBLE
 void System::identifyDependentParametersSparseQR(
-    const Eigen::MatrixXd& J,
-    const std::map<int, int>& jacobianconstraintmap,
+    const Eigen::SparseMatrix<double>& SJ,
     const GCS::VEC_pD& pdiagnoselist,
     bool silent
 )
 {
-    Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::COLAMDOrdering<int>> SqrJ;
-    Eigen::MatrixXd Rparams;
+    (void)silent;
 
-    int nontransprank;
+    Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::COLAMDOrdering<int>> SqrJ;
+    int nontransprank = 0;
 
     makeSparseQRDecomposition(
-        J,
-        jacobianconstraintmap,
+        SJ,
         SqrJ,
         nontransprank,
-        Rparams,
-        false,
-        true
-    );  // do not transpose allow one to diagnose parameters
+        /*transposeJ=*/false,
+        /*silent=*/true
+    );
 
-    identifyDependentParameters(SqrJ, Rparams, nontransprank, pdiagnoselist, silent);
+    const int cols = static_cast<int>(SqrJ.cols());
+    if (cols <= nontransprank) {
+        pDependentParametersGroups.clear();
+        return;
+    }
+
+    pDependentParametersGroups.assign(static_cast<size_t>(cols - nontransprank), VEC_pD());
+    const auto& colPerm = SqrJ.colsPermutation().indices();
+    extractSparseDependentRows(
+        SqrJ.matrixR(),
+        nontransprank,
+        cols,
+        [&](int groupIdx, const std::vector<int>& rows) {
+            auto& group = pDependentParametersGroups[static_cast<size_t>(groupIdx)];
+            group.reserve(rows.size() + 1);
+            for (int row : rows) {
+                int origCol = colPerm[row];
+                group.push_back(pdiagnoselist[origCol]);
+                pDependentParameters.push_back(pdiagnoselist[origCol]);
+            }
+            int origCol = colPerm[nontransprank + groupIdx];
+            group.push_back(pdiagnoselist[origCol]);
+            pDependentParameters.push_back(pdiagnoselist[origCol]);
+        }
+    );
 }
 #endif
 
@@ -5335,8 +5444,10 @@ void System::identifyDependentParameters(
     (void)silent;  // silent is only used in debug code, but it is important as Base::Console is not
                    // thread-safe. Removes warning in non Debug mode.
 
-    // int constrNum = SqrJ.rows(); // this is the other way around than for the transposed J
-    // int paramsNum = SqrJ.cols();
+    if (qrJ.cols() <= rank) {
+        pDependentParametersGroups.clear();
+        return;
+    }
 
     eliminateNonZerosOverPivotInUpperTriangularMatrix(Rparams, rank);
 
@@ -5470,18 +5581,18 @@ void System::identifyDependentGeometryParametersInTransposedJacobianDenseQRDecom
 
 void System::eliminateNonZerosOverPivotInUpperTriangularMatrix(Eigen::MatrixXd& R, int rank)
 {
-    for (int i = 1; i < rank; i++) {
-        // eliminate non zeros above pivot
-        assert(R(i, i) != 0);
-        for (int row = 0; row < i; row++) {
-            if (fabs(R(row, i)) > 1e-10) {
-                double coef = R(row, i) / R(i, i);
-                R.block(row, i + 1, 1, R.cols() - i - 1) -= coef
-                    * R.block(i, i + 1, 1, R.cols() - i - 1);
-            }
-            R(row, i) = 0;
-        }
+    const int cols = static_cast<int>(R.cols());
+    if (rank <= 1 || cols <= rank) {
+        return;
     }
+
+    auto R1 = R.topLeftCorner(rank, rank);
+    auto R2 = R.topRightCorner(rank, cols - rank);
+    R1.triangularView<Eigen::Upper>().solveInPlace(R2);
+    for (int i = 0; i < rank; ++i) {
+        R2.row(i) *= R(i, i);
+    }
+    R1.triangularView<Eigen::StrictlyUpper>().setZero();
 }
 
 template<typename T>
@@ -5513,6 +5624,25 @@ void System::identifyConflictingRedundantConstraints(
         conflictGroups[j - rank].push_back(clist[jacobianconstraintmap.at(origCol)]);
     }
 
+    resolveConflictGroups(
+        alg,
+        tagmultiplicity,
+        pdiagnoselist,
+        conflictGroups,
+        constrNum,
+        nonredundantconstrNum
+    );
+}
+
+void System::resolveConflictGroups(
+    Algorithm alg,
+    const std::map<int, int>& tagmultiplicity,
+    GCS::VEC_pD& pdiagnoselist,
+    std::vector<std::vector<Constraint*>>& conflictGroups,
+    int constrNum,
+    int& nonredundantconstrNum
+)
+{
     // Augment the information regarding the group of constraints that are conflicting or redundant.
     if (debugMode == IterationLevel) {
         SolverReportingManager::Manager().LogGroupOfConstraints(

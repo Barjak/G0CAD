@@ -148,12 +148,23 @@ private:
     SolveStatus solve_LM(SubSystem* subsys, bool isRedundantsolving = false);
     SolveStatus solve_DL(SubSystem* subsys, bool isRedundantsolving = false);
 
+    void buildDiagnoseParamList(GCS::VEC_pD& pdiagnoselist) const;
+
     void makeReducedJacobian(
         Eigen::MatrixXd& J,
         std::map<int, int>& jacobianconstraintmap,
         GCS::VEC_pD& pdiagnoselist,
         std::map<int, int>& tagmultiplicity
     );
+
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+    void makeReducedSparseJacobian(
+        Eigen::SparseMatrix<double>& SJ,
+        std::map<int, int>& jacobianconstraintmap,
+        GCS::VEC_pD& pdiagnoselist,
+        std::map<int, int>& tagmultiplicity
+    );
+#endif
 
     void makeDenseQRDecomposition(
         const Eigen::MatrixXd& J,
@@ -167,11 +178,9 @@ private:
 
 #ifdef EIGEN_SPARSEQR_COMPATIBLE
     void makeSparseQRDecomposition(
-        const Eigen::MatrixXd& J,
-        const std::map<int, int>& jacobianconstraintmap,
+        const Eigen::SparseMatrix<double>& SJ,
         Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::COLAMDOrdering<int>>& SqrJT,
         int& rank,
-        Eigen::MatrixXd& R,
         bool transposeJ = true,
         bool silent = false
     );
@@ -184,6 +193,15 @@ private:
         const GCS::VEC_pD& pdiagnoselist,
         int paramsNum,
         int rank
+    );
+
+    void resolveConflictGroups(
+        Algorithm alg,
+        const std::map<int, int>& tagmultiplicity,
+        GCS::VEC_pD& pdiagnoselist,
+        std::vector<std::vector<Constraint*>>& conflictGroups,
+        int constrNum,
+        int& nonredundantconstrNum
     );
 
     template<typename T>
@@ -203,8 +221,7 @@ private:
 
 #ifdef EIGEN_SPARSEQR_COMPATIBLE
     void identifyDependentParametersSparseQR(
-        const Eigen::MatrixXd& J,
-        const std::map<int, int>& jacobianconstraintmap,
+        const Eigen::SparseMatrix<double>& SJ,
         const GCS::VEC_pD& pdiagnoselist,
         bool silent = true
     );
