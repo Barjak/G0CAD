@@ -719,33 +719,72 @@ def splitArcEdge(edge, tol=0.1):
 
 
 def combineConnectedShapes(shapes):
-    done = False
-    while not done:
-        done = True
-        combined = []
-        Path.Log.debug("shapes: {}".format(shapes))
-        for shape in shapes:
-            connected = [
-                f
-                for f in combined
-                if shape.BoundBox.intersect(f.BoundBox) and isRoughly(shape.distToShape(f)[0], 0.0)
-            ]
-            # Path.Log.debug(
-            #     "  {}: connected: {} dist: {}".format(
-            #         len(combined),
-            #         connected,
-            #         [shape.distToShape(f)[0] for f in combined],
-            #     )
-            # )
-            if connected:
-                combined = [f for f in combined if f not in connected]
-                connected.append(shape)
-                combined.append(Part.makeCompound(connected))
-                done = False
-            else:
-                combined.append(shape)
-        shapes = combined
-    return shapes
+    shapes = list(shapes)
+    n = len(shapes)
+    if n <= 1:
+        return shapes
+
+    Path.Log.debug("shapes: {}".format(shapes))
+
+    # Cache 3D AABBs once and sweep-and-prune along X with Union-Find
+    bboxes = []
+    for sh in shapes:
+        bb = sh.BoundBox
+        bboxes.append((bb.XMin, bb.XMax, bb.YMin, bb.YMax, bb.ZMin, bb.ZMax))
+
+    order = sorted(range(n), key=lambda idx: bboxes[idx][0])
+    parent = list(range(n))
+    rank = [0] * n
+
+    def _find(x):
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            nxt = parent[x]
+            parent[x] = root
+            x = nxt
+        return root
+
+    def _union(a, b):
+        ra = _find(a)
+        rb = _find(b)
+        if ra == rb:
+            return
+        if rank[ra] < rank[rb]:
+            parent[ra] = rb
+        elif rank[ra] > rank[rb]:
+            parent[rb] = ra
+        else:
+            parent[rb] = ra
+            rank[ra] += 1
+
+    for pos_a in range(n):
+        i = order[pos_a]
+        ix0, ix1, iy0, iy1, iz0, iz1 = bboxes[i]
+        sh_i = shapes[i]
+        for pos_b in range(pos_a + 1, n):
+            j = order[pos_b]
+            jx0, jx1, jy0, jy1, jz0, jz1 = bboxes[j]
+            if jx0 > ix1:
+                break
+            if _find(i) == _find(j):
+                continue
+            if iy0 > jy1 or iy1 < jy0 or iz0 > jz1 or iz1 < jz0:
+                continue
+            if isRoughly(sh_i.distToShape(shapes[j])[0], 0.0):
+                _union(i, j)
+
+    groups = {}
+    for idx in range(n):
+        root = _find(idx)
+        grp = groups.get(root)
+        if grp is None:
+            groups[root] = [shapes[idx]]
+        else:
+            grp.append(shapes[idx])
+
+    return [grp[0] if len(grp) == 1 else Part.makeCompound(grp) for grp in groups.values()]
 
 
 def uncompound(shape):
