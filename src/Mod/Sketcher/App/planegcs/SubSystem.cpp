@@ -111,9 +111,11 @@ void SubSystem::initialize(VEC_pD& params, MAP_pD_pD& reductionmap)
 
     c2p.clear();
     p2c.clear();
-    for (std::vector<Constraint*>::iterator constr = clist.begin(); constr != clist.end(); ++constr) {
-        (*constr)->revertParams();  // ensure that the constraint points to the original parameters
-        VEC_pD constr_params_orig = (*constr)->params();
+    p2cIdx.clear();
+    for (int i = 0; i < csize; ++i) {
+        Constraint* constr = clist[i];
+        constr->revertParams();  // ensure that the constraint points to the original parameters
+        VEC_pD constr_params_orig = constr->params();
         SET_pD constr_params;
         for (VEC_pD::const_iterator p = constr_params_orig.begin(); p != constr_params_orig.end();
              ++p) {
@@ -124,8 +126,9 @@ void SubSystem::initialize(VEC_pD& params, MAP_pD_pD& reductionmap)
         }
         for (SET_pD::const_iterator p = constr_params.begin(); p != constr_params.end(); ++p) {
             //            jacobi.set(*constr, *p, 0.);
-            c2p[*constr].push_back(*p);
-            p2c[*p].push_back(*constr);
+            c2p[constr].push_back(*p);
+            p2c[*p].push_back(constr);
+            p2cIdx[*p].push_back(i);
         }
         //        (*constr)->redirectParams(pmap); // redirect parameters to pvec
     }
@@ -254,8 +257,11 @@ void SubSystem::calcJacobi(VEC_pD& params, Eigen::MatrixXd& jacobi)
     for (int j = 0; j < int(params.size()); j++) {
         MAP_pD_pD::const_iterator pmapfind = pmap.find(params[j]);
         if (pmapfind != pmap.end()) {
-            for (int i = 0; i < csize; i++) {
-                jacobi(i, j) = clist[i]->grad(pmapfind->second);
+            auto idxIt = p2cIdx.find(pmapfind->second);
+            if (idxIt != p2cIdx.end()) {
+                for (int row : idxIt->second) {
+                    jacobi(row, j) = clist[row]->grad(pmapfind->second);
+                }
             }
         }
     }
@@ -266,6 +272,35 @@ void SubSystem::calcJacobi(Eigen::MatrixXd& jacobi)
     calcJacobi(plist, jacobi);
 }
 
+void SubSystem::calcSparseJacobi(Eigen::SparseMatrix<double>& jacobi)
+{
+    jacobi.resize(csize, psize);
+    jacobi.setZero();
+
+    Eigen::VectorXi colCounts = Eigen::VectorXi::Zero(psize);
+    for (int j = 0; j < psize; ++j) {
+        auto idxIt = p2cIdx.find(&pvals[j]);
+        if (idxIt != p2cIdx.end()) {
+            colCounts[j] = static_cast<int>(idxIt->second.size());
+        }
+    }
+    jacobi.reserve(colCounts);
+
+    for (int j = 0; j < psize; ++j) {
+        double* pval = &pvals[j];
+        auto idxIt = p2cIdx.find(pval);
+        if (idxIt != p2cIdx.end()) {
+            for (int row : idxIt->second) {
+                double val = clist[row]->grad(pval);
+                if (val != 0.0) {
+                    jacobi.insert(row, j) = val;
+                }
+            }
+        }
+    }
+    jacobi.makeCompressed();
+}
+
 void SubSystem::calcGrad(VEC_pD& params, Eigen::VectorXd& grad)
 {
     assert(grad.size() == int(params.size()));
@@ -274,11 +309,11 @@ void SubSystem::calcGrad(VEC_pD& params, Eigen::VectorXd& grad)
     for (int j = 0; j < int(params.size()); j++) {
         MAP_pD_pD::const_iterator pmapfind = pmap.find(params[j]);
         if (pmapfind != pmap.end()) {
-            std::vector<Constraint*> constrs = p2c[pmapfind->second];
-            for (std::vector<Constraint*>::const_iterator constr = constrs.begin();
-                 constr != constrs.end();
-                 ++constr) {
-                grad[j] += (*constr)->error() * (*constr)->grad(pmapfind->second);
+            auto constrsIt = p2c.find(pmapfind->second);
+            if (constrsIt != p2c.end()) {
+                for (Constraint* constr : constrsIt->second) {
+                    grad[j] += constr->error() * constr->grad(pmapfind->second);
+                }
             }
         }
     }

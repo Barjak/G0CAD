@@ -1806,7 +1806,25 @@ void System::initSolution(Algorithm alg)
     reductionmaps.clear();                 // destroy any maps
     reductionmaps.resize(componentsSize);  // create empty maps to be filled in
     {
-        VEC_pD reducedParams = plist;
+        const size_t nParams = plist.size();
+        std::vector<int> ufParent(nParams);
+        std::vector<int> ufRank(nParams, 0);
+        VEC_pD ufKept = plist;
+        for (size_t i = 0; i < nParams; ++i) {
+            ufParent[i] = static_cast<int>(i);
+        }
+        auto ufFind = [&ufParent](int x) {
+            int root = x;
+            while (ufParent[root] != root) {
+                root = ufParent[root];
+            }
+            while (ufParent[x] != root) {
+                int next = ufParent[x];
+                ufParent[x] = root;
+                x = next;
+            }
+            return root;
+        };
 
         for (const auto& constr : clistR) {
             if (!(constr->getTag() >= 0 && constr->getTypeId() == Equal)) {
@@ -1818,14 +1836,28 @@ void System::initSolution(Algorithm alg)
                 continue;
             }
             reducedConstrs.insert(constr);
-            double* p_kept = reducedParams[it1->second];
-            double* p_replaced = reducedParams[it2->second];
-            std::ranges::replace(reducedParams, p_replaced, p_kept);
+            int r1 = ufFind(it1->second);
+            int r2 = ufFind(it2->second);
+            if (r1 != r2) {
+                double* p_kept = ufKept[r1];
+                if (ufRank[r1] < ufRank[r2]) {
+                    ufParent[r1] = r2;
+                    ufKept[r2] = p_kept;
+                }
+                else {
+                    ufParent[r2] = r1;
+                    if (ufRank[r1] == ufRank[r2]) {
+                        ++ufRank[r1];
+                    }
+                    ufKept[r1] = p_kept;
+                }
+            }
         }
-        for (size_t i = 0; i < plist.size(); ++i) {
-            if (plist[i] != reducedParams[i]) {
+        for (size_t i = 0; i < nParams; ++i) {
+            double* keptParam = ufKept[ufFind(static_cast<int>(i))];
+            if (plist[i] != keptParam) {
                 int cid = components[i];
-                reductionmaps[cid][plist[i]] = reducedParams[i];
+                reductionmaps[cid][plist[i]] = keptParam;
             }
         }
     }
