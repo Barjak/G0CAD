@@ -791,7 +791,9 @@ class ProcessSelectedFaces:
                     fNum = fcIdx + 1
                     outerFace = False
 
-                    gUR, ifL = self.findUnifiedRegions(FCS, wantInternal=not self.obj.InternalFeaturesCut)
+                    gUR, ifL = self.findUnifiedRegions(
+                        [(fcshp, fcIdx)], wantInternal=not self.obj.InternalFeaturesCut
+                    )
                     if len(gUR) > 0:
                         outerFace = gUR[0]
                     if self.obj.InternalFeaturesCut:
@@ -2028,96 +2030,74 @@ class FindUnifiedRegions:
         def keyFirst(tup):
             return tup[0]
 
-        # Sort edgeData data and prepare proxy indexes
+        # Sort edgeData data and group edges within length threshold in a single O(E) scan
         self.edgeData.sort(key=keyFirst)
         DATA = self.edgeData
         lenDATA = len(DATA)
-        indexes = [i for i in range(0, lenDATA)]
-        idxCnt = len(indexes)
+        if lenDATA == 0:
+            return
 
-        while idxCnt > 0:
-            processLast = True
-            # Pop off index for first edge
-            actvIdx = indexes.pop(0)
-            actvItem = DATA[actvIdx][0]  # 0 index is length
-            grp.append(actvIdx)
-            idxCnt -= 1
-
-            while idxCnt > 0:
-                tstIdx = indexes[0]
-                tstItem = DATA[tstIdx][0]
-
-                # test case(s) goes here
-                absLenDiff = abs(tstItem - actvItem)
-                if absLenDiff < threshold:
-                    # Remove test index from indexes
-                    indexes.pop(0)
-                    idxCnt -= 1
-                    grp.append(tstIdx)
-                else:
-                    if len(grp) > 1:
-                        # grp.sort()
-                        self.idGroups.append(grp)
-                    grp = []
-                    break
-            # Ewhile
-        # Ewhile
-        if processLast:
+        i = 0
+        while i < lenDATA:
+            actvItem = DATA[i][0]  # 0 index is length
+            grp = [i]
+            j = i + 1
+            while j < lenDATA and abs(DATA[j][0] - actvItem) < threshold:
+                grp.append(j)
+                j += 1
             if len(grp) > 1:
-                # grp.sort()
                 self.idGroups.append(grp)
+            i = j
 
     def _identifySharedEdgesByLength(self, grp):
         Path.Log.debug("_identifySharedEdgesByLength()")
-        holds = []
         specialIndexes = []
         threshold = self.geomToler
-
-        def keyFirst(tup):
-            return tup[0]
-
-        # Sort edgeData data
-        self.edgeData.sort(key=keyFirst)
         DATA = self.edgeData
-        lenGrp = len(grp)
+        nGrp = len(grp)
+        if nGrp < 2:
+            return
 
-        while lenGrp > 0:
-            # Pop off index for first edge
-            actvIdx = grp.pop(0)
-            actvItem = DATA[actvIdx][0]  # 0 index is length
-            lenGrp -= 1
-            while lenGrp > 0:
-                isTrue = False
-                # Pop off index for test edge
-                tstIdx = grp.pop(0)
-                tstItem = DATA[tstIdx][0]
-                lenGrp -= 1
+        # Group indices are already ordered by edgeData length from _groupEdgesByLength.
+        # Bucket by quantized CenterOfMass cells so matching takes O(|grp|) instead of O(|grp|^2).
+        invCell = 1.0 / max(threshold, 1e-6)
+        matched = [False] * nGrp
+        cellBuckets = {}
+        for pos, idx in enumerate(grp):
+            com = DATA[idx][1]
+            cx = int(math.floor(com.x * invCell))
+            cy = int(math.floor(com.y * invCell))
+            cellBuckets.setdefault((cx, cy), []).append(pos)
 
-                # test case(s) goes here
-                lenDiff = tstItem - actvItem
-                absLenDiff = abs(lenDiff)
-                if lenDiff > threshold:
-                    break
-                if absLenDiff < threshold:
-                    com1 = DATA[actvIdx][1]
-                    com2 = DATA[tstIdx][1]
-                    comDiff = com2.sub(com1).Length
-                    if comDiff < threshold:
-                        isTrue = True
+        for pos in range(nGrp):
+            if matched[pos]:
+                continue
+            actvIdx = grp[pos]
+            actvLen = DATA[actvIdx][0]
+            com1 = DATA[actvIdx][1]
+            cx = int(math.floor(com1.x * invCell))
+            cy = int(math.floor(com1.y * invCell))
 
-                # Action if test is true (finds special case)
-                if isTrue:
-                    specialIndexes.append(actvIdx)
-                    specialIndexes.append(tstIdx)
-                    break
-                else:
-                    holds.append(tstIdx)
+            bestPos = nGrp
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    bucket = cellBuckets.get((cx + dx, cy + dy))
+                    if not bucket:
+                        continue
+                    for candPos in bucket:
+                        if candPos <= pos or candPos >= bestPos or matched[candPos]:
+                            continue
+                        tstIdx = grp[candPos]
+                        if abs(DATA[tstIdx][0] - actvLen) >= threshold:
+                            continue
+                        if DATA[tstIdx][1].sub(com1).Length < threshold:
+                            bestPos = candPos
 
-            # Put hold indexes back in search group
-            holds.extend(grp)
-            grp = holds
-            lenGrp = len(grp)
-            holds = []
+            if bestPos < nGrp:
+                matched[pos] = True
+                matched[bestPos] = True
+                specialIndexes.append(actvIdx)
+                specialIndexes.append(grp[bestPos])
 
         if len(specialIndexes) > 0:
             # Remove shared edges from EDGES data
@@ -2128,25 +2108,9 @@ class FindUnifiedRegions:
     def _extractWiresFromEdges(self):
         Path.Log.debug("_extractWiresFromEdges()")
         DATA = self.edgeData
-        holds = []
-        firstEdge = None
-        cont = True
-        connectedEdges = []
-        connectedIndexes = []
-        connectedCnt = 0
-        LOOPS = []
-
-        def faceIndex(tup):
-            return tup[3]
 
         def faceArea(face):
             return face.Area
-
-        # Sort by face index on original model base
-        DATA.sort(key=faceIndex)
-        lenDATA = len(DATA)
-        indexes = [i for i in range(0, lenDATA)]
-        idxCnt = len(indexes)
 
         # Add circle edges into REGIONS list
         if len(self.circleData) > 0:
@@ -2154,82 +2118,14 @@ class FindUnifiedRegions:
                 face = Part.Face(Part.Wire(C[2]))
                 self.REGIONS.append(face)
 
-        actvIdx = indexes.pop(0)
-        actvEdge = DATA[actvIdx][2]
-        firstEdge = actvEdge  # DATA[connectedIndexes[0]][2]
-        idxCnt -= 1
-        connectedIndexes.append(actvIdx)
-        connectedEdges.append(actvEdge)
-        connectedCnt = 1
-
-        safety = 750
-        while cont:  # safety > 0
-            safety -= 1
-            notConnected = True
-            while idxCnt > 0:
-                isTrue = False
-                # Pop off index for test edge
-                tstIdx = indexes.pop(0)
-                tstEdge = DATA[tstIdx][2]
-                idxCnt -= 1
-                if self._edgesAreConnected(actvEdge, tstEdge):
-                    isTrue = True
-
-                if isTrue:
-                    notConnected = False
-                    connectedIndexes.append(tstIdx)
-                    connectedEdges.append(tstEdge)
-                    connectedCnt += 1
-                    actvIdx = tstIdx
-                    actvEdge = tstEdge
-                    break
-                else:
-                    holds.append(tstIdx)
-            # Ewhile
-
-            if connectedCnt > 2:
-                if self._edgesAreConnected(actvEdge, firstEdge):
-                    notConnected = False
-                    # Save loop components
-                    LOOPS.append(connectedEdges)
-                    # reset connected variables and re-assess
-                    connectedEdges = []
-                    connectedIndexes = []
-                    connectedCnt = 0
-                    indexes.sort()
-                    idxCnt = len(indexes)
-                    if idxCnt > 0:
-                        # Pop off index for first edge
-                        actvIdx = indexes.pop(0)
-                        actvEdge = DATA[actvIdx][2]
-                        idxCnt -= 1
-                        firstEdge = actvEdge
-                        connectedIndexes.append(actvIdx)
-                        connectedEdges.append(actvEdge)
-                        connectedCnt = 1
-            # Eif
-
-            # Put holds indexes back in search stack
-            if notConnected:
-                holds.append(actvIdx)
-            holds.extend(indexes)
-            indexes = holds
-            idxCnt = len(indexes)
-            holds = []
-            if idxCnt == 0:
-                cont = False
-            if safety == 0:
-                cont = False
-        # Ewhile
+        # Extract connected edge loops directly via Part.sortEdges (replaces O(E^2) pop(0) loop)
+        LOOPS = Part.sortEdges([d[2] for d in DATA]) if len(DATA) > 0 else []
 
         numLoops = len(LOOPS)
         Path.Log.debug(" -numLoops: {}.".format(numLoops))
         if numLoops > 0:
-            for li in range(0, numLoops):
-                Edges = LOOPS[li]
-                # for e in Edges:
-                #    self._showShape(e, 'Loop_{}_Edge'.format(li))
-                wire = Part.Wire(Part.__sortEdges__(Edges))
+            for Edges in LOOPS:
+                wire = Part.Wire(Edges)
                 if wire.isClosed():
                     # This simple Part.Face() method fails to catch
                     # wires with tangent closed wires, or an external
@@ -2249,73 +2145,73 @@ class FindUnifiedRegions:
                     inverse = extdBBFace1.cut(wireSolid)
                     face = extdBBFace2.cut(inverse)
                     self.REGIONS.append(face)
+        if len(self.REGIONS) > 1:
             self.REGIONS.sort(key=faceArea, reverse=True)
 
     def _identifyInternalFeatures(self):
         Path.Log.debug("_identifyInternalFeatures()")
-        remList = []
+        remSet = set()
+        regBoxes = [
+            (r.BoundBox.XMin, r.BoundBox.XMax, r.BoundBox.YMin, r.BoundBox.YMax)
+            for r in self.REGIONS
+        ]
 
         for top, fcIdx in self.topFaces:
             big = Part.Face(top.OuterWire)
-            for s in range(0, len(self.REGIONS)):
-                if s not in remList:
+            bb = big.BoundBox
+            bx0, bx1, by0, by1 = bb.XMin, bb.XMax, bb.YMin, bb.YMax
+            for s, (rx0, rx1, ry0, ry1) in enumerate(regBoxes):
+                if s in remSet:
+                    continue
+                if bx0 < rx0 and bx1 > rx1 and by0 < ry0 and by1 > ry1:
                     small = self.REGIONS[s]
-                    if self._isInBoundBox(big, small):
-                        cmn = big.common(small)
-                        if cmn.Area > 0.0:
-                            self.INTERNALS.append(small)
-                            remList.append(s)
-                            break
-                        else:
-                            Path.Log.debug(" - No common area.\n")
+                    cmn = big.common(small)
+                    if cmn.Area > 0.0:
+                        self.INTERNALS.append(small)
+                        remSet.add(s)
+                        break
+                    else:
+                        Path.Log.debug(" - No common area.\n")
 
-        remList.sort(reverse=True)
-        for ri in remList:
-            self.REGIONS.pop(ri)
+        if remSet:
+            self.REGIONS = [r for idx, r in enumerate(self.REGIONS) if idx not in remSet]
 
     def _processNestedRegions(self):
         Path.Log.debug("_processNestedRegions()")
-        cont = True
-        hold = []
-        Ids = []
-        remList = []
-        for i in range(0, len(self.REGIONS)):
-            Ids.append(i)
-        idsCnt = len(Ids)
+        nReg = len(self.REGIONS)
+        if nReg < 2:
+            return
 
-        while cont:
-            while idsCnt > 0:
-                hi = Ids.pop(0)
-                high = self.REGIONS[hi]
-                idsCnt -= 1
-                while idsCnt > 0:
-                    isTrue = False
-                    li = Ids.pop(0)
-                    idsCnt -= 1
+        # REGIONS is sorted by descending Area; cache 2D AABBs once for O(1) pruning.
+        # Also fixes the prior `hold.append(hi)` typo (which dropped `li` and re-queued `hi`)
+        # and accumulates multiple nested cuts onto `high`.
+        regBoxes = [
+            (r.BoundBox.XMin, r.BoundBox.XMax, r.BoundBox.YMin, r.BoundBox.YMax)
+            for r in self.REGIONS
+        ]
+        removed = set()
+        for hi in range(nReg):
+            if hi in removed:
+                continue
+            high = self.REGIONS[hi]
+            hx0, hx1, hy0, hy1 = regBoxes[hi]
+            nestedLows = []
+            for li in range(hi + 1, nReg):
+                if li in removed:
+                    continue
+                lx0, lx1, ly0, ly1 = regBoxes[li]
+                if hx0 < lx0 and hx1 > lx1 and hy0 < ly0 and hy1 > ly1:
                     low = self.REGIONS[li]
-                    # Test case here
-                    if self._isInBoundBox(high, low):
-                        cmn = high.common(low)
-                        if cmn.Area > 0.0:
-                            isTrue = True
-                    # if True action here
-                    if isTrue:
-                        self.REGIONS[hi] = high.cut(low)
-                        remList.append(li)
-                    else:
-                        hold.append(hi)
-                # Ewhile
-                hold.extend(Ids)
-                Ids = hold
-                hold = []
-                idsCnt = len(Ids)
-                if len(Ids) == 0:
-                    cont = False
-            # Ewhile
-        # Ewhile
-        remList.sort(reverse=True)
-        for ri in remList:
-            self.REGIONS.pop(ri)
+                    cmn = high.common(low)
+                    if cmn.Area > 0.0:
+                        nestedLows.append(low)
+                        removed.add(li)
+            if nestedLows:
+                high = high.cut(nestedLows[0] if len(nestedLows) == 1 else Part.makeCompound(nestedLows))
+                self.REGIONS[hi] = high
+
+        if removed:
+            self.REGIONS = [r for idx, r in enumerate(self.REGIONS) if idx not in removed]
 
     # Accessory methods
     def _getCompleteCrossSection(self, shape):
