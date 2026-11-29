@@ -1739,6 +1739,9 @@ private:
 static void ClipPathsToBox(const Paths64& paths, const BoundBox& box, Paths64& out)
 {
     out.clear();
+    if (box.minX >= box.maxX || box.minY >= box.maxY) {
+        return;
+    }
     Paths64 subj;
     for (const Path64& p : paths) {
         if (p.empty()) {
@@ -1756,13 +1759,12 @@ static void ClipPathsToBox(const Paths64& paths, const BoundBox& box, Paths64& o
     if (subj.empty()) {
         return;
     }
-    Path64 rect = {
-        Point64(box.minX, box.minY),
-        Point64(box.maxX, box.minY),
-        Point64(box.maxX, box.maxY),
-        Point64(box.minX, box.maxY)
-    };
-    out = Intersect(subj, Paths64 {rect}, FillRule::EvenOdd);
+    const Rect64 rect(box.minX, box.minY, box.maxX, box.maxY);
+    Paths64 preClipped = RectClip(rect, subj);
+    if (preClipped.empty()) {
+        return;
+    }
+    out = Union(preClipped, FillRule::EvenOdd);
 }
 
 class ClearedArea
@@ -1776,18 +1778,35 @@ public:
     void SetClearedPaths(const Paths64& paths)
     {
         clearedPaths = paths;
+        rebuildPathBoxes();
         bboxPathsInvalid = true;
         bboxClippedInvalid = true;
         invalidateWindows();
+        dirtyBoxValid = false;
     }
 
     void AddClearedPaths(const Paths64& paths)
     {
-        clearedPaths = Union(clearedPaths, paths, FillRule::EvenOdd);
-        clearedPaths = SimplifyPathsFilterPancakes(clearedPaths, CLEAN_POLYGONS_TOLERANCE);
-        bboxPathsInvalid = true;
-        bboxClippedInvalid = true;
-        invalidateWindows();
+        if (paths.empty()) {
+            return;
+        }
+        BoundBox addBB;
+        bool hasAddBB = false;
+        for (const Path64& p : paths) {
+            for (const Point64& pt : p) {
+                if (!hasAddBB) {
+                    addBB.SetFirstPoint(pt);
+                    hasAddBB = true;
+                }
+                else {
+                    addBB.AddPoint(pt);
+                }
+            }
+        }
+        if (!hasAddBB) {
+            return;
+        }
+        mergeWithLocalUnion(paths, addBB);
     }
 
     void ExpandCleared(const Path64& toClearToolPath)
@@ -1797,12 +1816,38 @@ public:
         }
         Perf_ExpandCleared.Start();
         Paths64 toolCoverPoly = OffsetPath(toClearToolPath, toolRadiusScaled + 1, EndType::Round);
-        clearedPaths = Union(clearedPaths, toolCoverPoly, FillRule::EvenOdd);
-        clearedPaths = SimplifyPathsFilterPancakes(clearedPaths, CLEAN_POLYGONS_TOLERANCE);
-        bboxPathsInvalid = true;
-        bboxClippedInvalid = true;
-        invalidateWindows();
+        BoundBox coverBB;
+        bool hasCoverBB = false;
+        for (const Path64& p : toolCoverPoly) {
+            for (const Point64& pt : p) {
+                if (!hasCoverBB) {
+                    coverBB.SetFirstPoint(pt);
+                    hasCoverBB = true;
+                }
+                else {
+                    coverBB.AddPoint(pt);
+                }
+            }
+        }
+        if (hasCoverBB) {
+            mergeWithLocalUnion(toolCoverPoly, coverBB);
+        }
         Perf_ExpandCleared.Stop();
+    }
+
+    void ResetDirtyBox()
+    {
+        dirtyBoxValid = false;
+    }
+
+    bool HasDirtyBox() const
+    {
+        return dirtyBoxValid;
+    }
+
+    const BoundBox& GetDirtyBox() const
+    {
+        return dirtyBox;
     }
 
     // Cleared area restricted to a window that contains \a query. Exact inside the window
@@ -1860,7 +1905,7 @@ public:
         const int64_t grow = max(max(2 * extent, 8 * toolRadiusScaled), 2 * margin);
         lru->box = query;
         lru->box.Expand(grow);
-        ClipPathsToBox(clearedPaths, lru->box, lru->paths);
+        clipClearedToBox(lru->box, lru->paths);
         lru->eroded.clear();
         lru->gridBuilt = false;
         lru->valid = true;
@@ -1933,13 +1978,7 @@ public:
             const int deltaWindow = delta * clearedBoundedWindowScale;
             clearedBBWindow.SetFirstPoint(Point64(toolPos.x - deltaWindow, toolPos.y - deltaWindow));
             clearedBBWindow.AddPoint(Point64(toolPos.x + deltaWindow, toolPos.y + deltaWindow));
-
-            Path64 bbPath;
-            bbPath.push_back(Point64(toolPos.x - deltaWindow, toolPos.y - deltaWindow));
-            bbPath.push_back(Point64(toolPos.x + deltaWindow, toolPos.y - deltaWindow));
-            bbPath.push_back(Point64(toolPos.x + deltaWindow, toolPos.y + deltaWindow));
-            bbPath.push_back(Point64(toolPos.x - deltaWindow, toolPos.y + deltaWindow));
-            clearedBoundedWindow = Intersect(Paths64 {bbPath}, clearedPaths, FillRule::EvenOdd);
+            clipClearedToBox(clearedBBWindow, clearedBoundedWindow);
         }
 
         // finally, perform the query using data from the window
@@ -1965,6 +2004,7 @@ public:
 
 private:
     Paths64 clearedPaths;
+    std::vector<BoundBox> clearedPathBoxes;
     Paths64 clearedBoundedWindow;
     Paths64 clearedBoundedClipped;
     Paths64 clearedBoundedPaths;
@@ -1973,18 +2013,129 @@ private:
     BoundBox clearedBBWindow;
     BoundBox clearedBBClippedInFocus;
     BoundBox clearedBBPathsInFocus;
+    BoundBox dirtyBox;
+    bool dirtyBoxValid = false;
 
-    bool bboxClippedInvalid = false;
-    bool bboxPathsInvalid = false;
+    bool bboxClippedInvalid = true;
+    bool bboxPathsInvalid = true;
     int clearedBoundedWindowScale = 10;
 
     Window windows[4];
     unsigned long windowUseCounter = 0;
 
+    static BoundBox computePathBox(const Path64& path)
+    {
+        if (path.empty()) {
+            return BoundBox();
+        }
+        BoundBox bb(path.front());
+        for (size_t i = 1; i < path.size(); ++i) {
+            bb.AddPoint(path[i]);
+        }
+        return bb;
+    }
+
+    void rebuildPathBoxes()
+    {
+        clearedPathBoxes.clear();
+        clearedPathBoxes.reserve(clearedPaths.size());
+        for (const Path64& p : clearedPaths) {
+            clearedPathBoxes.push_back(computePathBox(p));
+        }
+    }
+
+    void clipClearedToBox(const BoundBox& box, Paths64& out) const
+    {
+        out.clear();
+        if (box.minX >= box.maxX || box.minY >= box.maxY) {
+            return;
+        }
+        Paths64 subj;
+        for (size_t i = 0; i < clearedPaths.size(); ++i) {
+            if (clearedPaths[i].empty() || !clearedPathBoxes[i].CollidesWith(box)) {
+                continue;
+            }
+            subj.push_back(clearedPaths[i]);
+        }
+        if (subj.empty()) {
+            return;
+        }
+        const Rect64 rect(box.minX, box.minY, box.maxX, box.maxY);
+        Paths64 preClipped = RectClip(rect, subj);
+        if (preClipped.empty()) {
+            return;
+        }
+        out = Union(preClipped, FillRule::EvenOdd);
+    }
+
+    void mergeWithLocalUnion(const Paths64& added, const BoundBox& addedBB)
+    {
+        BoundBox queryBB = addedBB;
+        queryBB.Expand(2);
+
+        Paths64 overlapping;
+        Paths64 disjoint;
+        std::vector<BoundBox> disjointBoxes;
+        disjoint.reserve(clearedPaths.size());
+        disjointBoxes.reserve(clearedPaths.size());
+
+        for (size_t i = 0; i < clearedPaths.size(); ++i) {
+            if (clearedPaths[i].empty()) {
+                continue;
+            }
+            if (clearedPathBoxes[i].CollidesWith(queryBB)) {
+                overlapping.push_back(std::move(clearedPaths[i]));
+            }
+            else {
+                disjoint.push_back(std::move(clearedPaths[i]));
+                disjointBoxes.push_back(clearedPathBoxes[i]);
+            }
+        }
+
+        Paths64 merged = Union(overlapping, added, FillRule::EvenOdd);
+        disjoint.reserve(disjoint.size() + merged.size());
+        disjointBoxes.reserve(disjointBoxes.size() + merged.size());
+        for (Path64& p : merged) {
+            if (p.empty()) {
+                continue;
+            }
+            disjointBoxes.push_back(computePathBox(p));
+            disjoint.push_back(std::move(p));
+        }
+        clearedPaths = std::move(disjoint);
+        clearedPathBoxes = std::move(disjointBoxes);
+
+        if (!dirtyBoxValid) {
+            dirtyBox = addedBB;
+            dirtyBoxValid = true;
+        }
+        else {
+            dirtyBox.AddPoint(Point64(addedBB.minX, addedBB.minY));
+            dirtyBox.AddPoint(Point64(addedBB.maxX, addedBB.maxY));
+        }
+
+        bboxPathsInvalid = true;
+        if (!bboxClippedInvalid
+            && (clearedBBClippedInFocus.CollidesWith(queryBB)
+                || clearedBBWindow.CollidesWith(queryBB))) {
+            bboxClippedInvalid = true;
+        }
+        invalidateWindows(queryBB);
+    }
+
     void invalidateWindows()
     {
         for (Window& w : windows) {
             w.valid = false;
+        }
+    }
+
+    void invalidateWindows(const BoundBox& dirty)
+    {
+        for (Window& w : windows) {
+            if (w.valid && w.box.CollidesWith(dirty)) {
+                w.valid = false;
+            }
         }
     }
 };
@@ -4989,9 +5140,7 @@ void Adaptive2d::ProcessPolyNode(
                 toClearPath.clear();
                 lastExpandToolDir = toolDir;
 
-                // Find nearby uncleared area in the forward direction
-                Paths64 clearedArea = cleared.GetCleared();
-
+                // Find nearby uncleared area in the forward direction using windowed cleared query
                 // 1.5 > sqrt(2) for the constructed triangle to contain possible steps
                 double dist = (nominalStep + toolRadiusScaled) * 1.5;
                 PointD leftAngle = rotate(toolDir, -std::numbers::pi / 4);
@@ -5010,7 +5159,11 @@ void Adaptive2d::ProcessPolyNode(
                     }
                 );
 
-                clearedArea = Difference(Paths64 {triangle}, clearedArea, FillRule::EvenOdd);
+                BoundBox triBB(triangle[0]);
+                triBB.AddPoint(triangle[1]);
+                triBB.AddPoint(triangle[2]);
+                Paths64 clearedArea
+                    = Difference(Paths64 {triangle}, cleared.GetClearedWindow(triBB), FillRule::EvenOdd);
 
                 if (clearedArea.empty()) {
                     continue;
@@ -5755,11 +5908,19 @@ void Adaptive2d::ProcessPolyNode(
             toClearPath.clear();
         }
 
-        Paths64 newlyClearedAreas
-            = Difference(cleared.GetCleared(), clearedBeforePass.GetCleared(), FillRule::EvenOdd);
         cumulativeCutArea = 0;
-        for (Path64& a : newlyClearedAreas) {
-            cumulativeCutArea += Area(a);
+        const bool passDidExpand = cleared.HasDirtyBox();
+        if (passDidExpand) {
+            BoundBox diffBB = cleared.GetDirtyBox();
+            diffBB.Expand(4);
+            Paths64 newlyClearedAreas = Difference(
+                cleared.GetClearedWindow(diffBB),
+                clearedBeforePass.GetClearedWindow(diffBB),
+                FillRule::EvenOdd
+            );
+            for (const Path64& a : newlyClearedAreas) {
+                cumulativeCutArea += Area(a);
+            }
         }
 
         if (cumulativeCutArea >= 1) {
@@ -5784,7 +5945,10 @@ void Adaptive2d::ProcessPolyNode(
             break;
         }
 
-        clearedBeforePass.SetClearedPaths(cleared.GetCleared());
+        if (passDidExpand) {
+            clearedBeforePass.SetClearedPaths(cleared.GetCleared());
+            cleared.ResetDirtyBox();
+        }
         engagePoint = getEngagePoint(toolPos);
         if (engagePoint) {
             toolPos = std::get<Point64>(*engagePoint);
