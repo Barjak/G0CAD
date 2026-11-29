@@ -24,7 +24,11 @@
 
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <deque>
 #include <limits>
+#include <unordered_map>
 
 #include <Base/Console.h>
 #include <Base/Sequencer.h>
@@ -404,7 +408,7 @@ void MeshAlgorithm::GetFacetBorders(
     }
 
     // collect all boundary edges (unsorted)
-    std::list<std::pair<PointIndex, PointIndex>> aclEdges;
+    std::vector<std::pair<PointIndex, PointIndex>> aclEdges;
     for (FacetIndex it : raulInd) {
         const MeshFacet& rclFacet = rclFAry[it];
         for (unsigned short i = 0; i < 3; i++) {
@@ -423,69 +427,102 @@ void MeshAlgorithm::GetFacetBorders(
         return;  // no borders found (=> solid)
     }
 
-    // search for edges in the unsorted list
-    PointIndex ulFirst {}, ulLast {};
-    std::list<PointIndex> clBorder;
-    ulFirst = aclEdges.begin()->first;
-    ulLast = aclEdges.begin()->second;
+    // Build O(E) endpoint adjacency maps (first -> edge indices, second -> edge indices)
+    const size_t nEdges = aclEdges.size();
+    std::unordered_map<PointIndex, std::vector<size_t>> byFirst;
+    std::unordered_map<PointIndex, std::vector<size_t>> bySecond;
+    byFirst.reserve(nEdges);
+    bySecond.reserve(nEdges);
+    for (size_t i = 0; i < nEdges; ++i) {
+        byFirst[aclEdges[i].first].push_back(i);
+        bySecond[aclEdges[i].second].push_back(i);
+    }
 
-    aclEdges.erase(aclEdges.begin());
-    clBorder.push_back(ulFirst);
-    clBorder.push_back(ulLast);
+    std::vector<uint8_t> used(nEdges, 0);
+    std::vector<size_t> candidates;
+    std::deque<PointIndex> clBorder;
+    size_t nextSeed = 0;
 
-    while (!aclEdges.empty()) {
-        // get adjacent edge
-        std::list<std::pair<PointIndex, PointIndex>>::iterator pEI;
-        for (pEI = aclEdges.begin(); pEI != aclEdges.end(); ++pEI) {
-            if (pEI->first == ulLast) {
-                ulLast = pEI->second;
-                clBorder.push_back(ulLast);
-                aclEdges.erase(pEI);
-                pEI = aclEdges.begin();
+    auto gatherFrom = [&](const std::unordered_map<PointIndex, std::vector<size_t>>& m, PointIndex pt) {
+        auto it = m.find(pt);
+        if (it == m.end()) {
+            return;
+        }
+        for (size_t idx : it->second) {
+            if (!used[idx]) {
+                candidates.push_back(idx);
+            }
+        }
+    };
+
+    while (true) {
+        while (nextSeed < nEdges && used[nextSeed]) {
+            ++nextSeed;
+        }
+        if (nextSeed >= nEdges) {
+            break;
+        }
+
+        PointIndex ulFirst = aclEdges[nextSeed].first;
+        PointIndex ulLast = aclEdges[nextSeed].second;
+        used[nextSeed] = 1;
+        clBorder.clear();
+        clBorder.push_back(ulFirst);
+        clBorder.push_back(ulLast);
+
+        while (ulLast != ulFirst) {
+            candidates.clear();
+            gatherFrom(byFirst, ulLast);
+            gatherFrom(bySecond, ulFirst);
+            if (ignoreOrientation) {
+                gatherFrom(bySecond, ulLast);
+                gatherFrom(byFirst, ulFirst);
+            }
+            if (candidates.empty()) {
                 break;
             }
-            if (pEI->second == ulFirst) {
-                ulFirst = pEI->first;
-                clBorder.push_front(ulFirst);
-                aclEdges.erase(pEI);
-                pEI = aclEdges.begin();
-                break;
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+            // Pick lowest-index matching edge to preserve exact deterministic output order
+            bool matched = false;
+            for (size_t idx : candidates) {
+                const auto& e = aclEdges[idx];
+                if (e.first == ulLast) {
+                    ulLast = e.second;
+                    clBorder.push_back(ulLast);
+                    used[idx] = 1;
+                    matched = true;
+                    break;
+                }
+                if (e.second == ulFirst) {
+                    ulFirst = e.first;
+                    clBorder.push_front(ulFirst);
+                    used[idx] = 1;
+                    matched = true;
+                    break;
+                }
+                if (e.second == ulLast && ignoreOrientation) {
+                    ulLast = e.first;
+                    clBorder.push_back(ulLast);
+                    used[idx] = 1;
+                    matched = true;
+                    break;
+                }
+                if (e.first == ulFirst && ignoreOrientation) {
+                    ulFirst = e.second;
+                    clBorder.push_front(ulFirst);
+                    used[idx] = 1;
+                    matched = true;
+                    break;
+                }
             }
-            // Note: Using this might result into boundaries with wrong orientation.
-            // But if the mesh has some facets with wrong orientation we might get
-            // broken boundary curves.
-            if (pEI->second == ulLast && ignoreOrientation) {
-                ulLast = pEI->first;
-                clBorder.push_back(ulLast);
-                aclEdges.erase(pEI);
-                pEI = aclEdges.begin();
-                break;
-            }
-            if (pEI->first == ulFirst && ignoreOrientation) {
-                ulFirst = pEI->second;
-                clBorder.push_front(ulFirst);
-                aclEdges.erase(pEI);
-                pEI = aclEdges.begin();
+            if (!matched) {
                 break;
             }
         }
 
-        // Note: Calling erase on list iterators doesn't force a re-allocation and
-        // thus doesn't invalidate the iterator itself, only the referenced object
-        if ((pEI == aclEdges.end()) || aclEdges.empty() || (ulLast == ulFirst)) {
-            // no further edge found or closed polyline, respectively
-            rclBorders.emplace_back(clBorder.begin(), clBorder.end());
-            clBorder.clear();
-
-            if (!aclEdges.empty()) {
-                // start new boundary
-                ulFirst = aclEdges.begin()->first;
-                ulLast = aclEdges.begin()->second;
-                aclEdges.erase(aclEdges.begin());
-                clBorder.push_back(ulFirst);
-                clBorder.push_back(ulLast);
-            }
-        }
+        rclBorders.emplace_back(clBorder.begin(), clBorder.end());
     }
 }
 
@@ -564,19 +601,89 @@ void MeshAlgorithm::GetFacetsBorders(
         }
     }
 
-    // if the first element is not an edge of "uFacets" then give up
-    while (!openEdges.empty()) {
-        PointIndex first = openEdges.begin()->first;
-        PointIndex second = openEdges.begin()->second;
-        if (!rPAry[first].IsFlag(MeshPoint::TMP0)) {
+    // Build O(E) endpoint adjacency maps ONCE across all open edges
+    const size_t nEdges = openEdges.size();
+    std::vector<std::pair<PointIndex, PointIndex>> edgeVec;
+    edgeVec.reserve(nEdges);
+    std::unordered_map<PointIndex, std::vector<size_t>> byFirst;
+    std::unordered_map<PointIndex, std::vector<size_t>> bySecond;
+    byFirst.reserve(nEdges);
+    bySecond.reserve(nEdges);
+    for (const auto& e : openEdges) {
+        const size_t idx = edgeVec.size();
+        edgeVec.push_back(e);
+        byFirst[e.first].push_back(idx);
+        bySecond[e.second].push_back(idx);
+    }
+
+    std::vector<uint8_t> used(nEdges, 0);
+    std::vector<size_t> candidates;
+    std::deque<PointIndex> boundary;
+    size_t nextSeed = 0;
+
+    // if the first remaining element is not an edge of "uFacets" then give up
+    while (true) {
+        while (nextSeed < nEdges && used[nextSeed]) {
+            ++nextSeed;
+        }
+        if (nextSeed >= nEdges) {
             break;
         }
-        if (!rPAry[second].IsFlag(MeshPoint::TMP0)) {
+        PointIndex ulFirst = edgeVec[nextSeed].first;
+        PointIndex ulLast = edgeVec[nextSeed].second;
+        if (!rPAry[ulFirst].IsFlag(MeshPoint::TMP0) || !rPAry[ulLast].IsFlag(MeshPoint::TMP0)) {
             break;
         }
 
-        std::list<PointIndex> boundary;
-        SplitBoundaryFromOpenEdges(openEdges, boundary);
+        used[nextSeed] = 1;
+        boundary.clear();
+        boundary.push_back(ulFirst);
+        boundary.push_back(ulLast);
+
+        while (ulLast != ulFirst) {
+            candidates.clear();
+            if (auto it = byFirst.find(ulLast); it != byFirst.end()) {
+                for (size_t idx : it->second) {
+                    if (!used[idx]) {
+                        candidates.push_back(idx);
+                    }
+                }
+            }
+            if (auto it = bySecond.find(ulFirst); it != bySecond.end()) {
+                for (size_t idx : it->second) {
+                    if (!used[idx]) {
+                        candidates.push_back(idx);
+                    }
+                }
+            }
+            if (candidates.empty()) {
+                break;
+            }
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+            bool matched = false;
+            for (size_t idx : candidates) {
+                const auto& e = edgeVec[idx];
+                if (e.first == ulLast) {
+                    ulLast = e.second;
+                    boundary.push_back(ulLast);
+                    used[idx] = 1;
+                    matched = true;
+                    break;
+                }
+                if (e.second == ulFirst) {
+                    ulFirst = e.first;
+                    boundary.push_front(ulFirst);
+                    used[idx] = 1;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                break;
+            }
+        }
         rBorders.emplace_back(boundary.begin(), boundary.end());
     }
 }
@@ -591,35 +698,73 @@ void MeshAlgorithm::SplitBoundaryFromOpenEdges(
         return;
     }
 
-    PointIndex ulFirst = openEdges.begin()->first;
-    PointIndex ulLast = openEdges.begin()->second;
+    using EdgeIter = std::list<std::pair<PointIndex, PointIndex>>::iterator;
+    std::vector<EdgeIter> edgeIters;
+    edgeIters.reserve(openEdges.size());
+    std::unordered_map<PointIndex, std::vector<size_t>> byFirst;
+    std::unordered_map<PointIndex, std::vector<size_t>> bySecond;
+    byFirst.reserve(openEdges.size());
+    bySecond.reserve(openEdges.size());
+    for (EdgeIter it = openEdges.begin(); it != openEdges.end(); ++it) {
+        const size_t idx = edgeIters.size();
+        edgeIters.push_back(it);
+        byFirst[it->first].push_back(idx);
+        bySecond[it->second].push_back(idx);
+    }
 
-    openEdges.erase(openEdges.begin());
+    std::vector<uint8_t> used(edgeIters.size(), 0);
+    std::vector<size_t> candidates;
+
+    PointIndex ulFirst = edgeIters[0]->first;
+    PointIndex ulLast = edgeIters[0]->second;
+    used[0] = 1;
+    openEdges.erase(edgeIters[0]);
     boundary.push_back(ulFirst);
     boundary.push_back(ulLast);
 
     while (ulLast != ulFirst) {
-        // find adjacent edge
-        std::list<std::pair<PointIndex, PointIndex>>::iterator pEI;
-        for (pEI = openEdges.begin(); pEI != openEdges.end(); ++pEI) {
+        candidates.clear();
+        if (auto it = byFirst.find(ulLast); it != byFirst.end()) {
+            for (size_t idx : it->second) {
+                if (!used[idx]) {
+                    candidates.push_back(idx);
+                }
+            }
+        }
+        if (auto it = bySecond.find(ulFirst); it != bySecond.end()) {
+            for (size_t idx : it->second) {
+                if (!used[idx]) {
+                    candidates.push_back(idx);
+                }
+            }
+        }
+        if (candidates.empty()) {
+            break;
+        }
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+        bool matched = false;
+        for (size_t idx : candidates) {
+            EdgeIter pEI = edgeIters[idx];
             if (pEI->first == ulLast) {
                 ulLast = pEI->second;
                 boundary.push_back(ulLast);
+                used[idx] = 1;
                 openEdges.erase(pEI);
-                pEI = openEdges.begin();
+                matched = true;
                 break;
             }
             if (pEI->second == ulFirst) {
                 ulFirst = pEI->first;
                 boundary.push_front(ulFirst);
+                used[idx] = 1;
                 openEdges.erase(pEI);
-                pEI = openEdges.begin();
+                matched = true;
                 break;
             }
         }
-
-        // cannot close the border
-        if (pEI == openEdges.end()) {
+        if (!matched) {
             break;
         }
     }
@@ -1629,102 +1774,194 @@ bool MeshAlgorithm::ConnectLines(
     float fMinEps
 ) const
 {
-    using TCIter = std::list<std::pair<Base::Vector3f, Base::Vector3f>>::iterator;
-
+    const float epsLinear = std::max(fMinEps, 0.0F);
     // square search radius
-    // const float fMinEps = 1.0e-2f; // := 10 micrometer distance
-    fMinEps = fMinEps * fMinEps;
+    const float fMinEpsSq = fMinEps * fMinEps;
+    const float fToDelDist = fMinEpsSq / 10.0F;
 
-    // remove all lines whose distance is smaller than epsilon
-    std::list<TCIter> _clToDelete;
-    float fToDelDist = fMinEps / 10.0F;
-    for (TCIter pF = rclLines.begin(); pF != rclLines.end(); ++pF) {
-        if (Base::DistanceP2(pF->first, pF->second) < fToDelDist) {
-            _clToDelete.push_back(pF);
+    // filter out degenerate segments shorter than epsilon into a contiguous vector
+    std::vector<std::pair<Base::Vector3f, Base::Vector3f>> lines;
+    lines.reserve(rclLines.size());
+    for (const auto& seg : rclLines) {
+        if (Base::DistanceP2(seg.first, seg.second) >= fToDelDist) {
+            lines.push_back(seg);
         }
     }
+    rclLines.clear();
 
-    for (auto& pI : _clToDelete) {
-        rclLines.erase(pI);
-    }
+    if (!lines.empty()) {
+        struct LineCellKey
+        {
+            int64_t x, y, z;
+            bool operator==(const LineCellKey& o) const
+            {
+                return x == o.x && y == o.y && z == o.z;
+            }
+        };
+        struct LineCellKeyHash
+        {
+            size_t operator()(const LineCellKey& k) const noexcept
+            {
+                uint64_t h = static_cast<uint64_t>(k.x) * 73856093ULL;
+                h ^= static_cast<uint64_t>(k.y) * 19349663ULL;
+                h ^= static_cast<uint64_t>(k.z) * 83492791ULL;
+                h ^= (h >> 33);
+                h *= 0xff51afd7ed558ccdULL;
+                h ^= (h >> 33);
+                return static_cast<size_t>(h);
+            }
+        };
 
-    while (!rclLines.empty()) {
-        TCIter pF;
+        const double ox = lines[0].first.x;
+        const double oy = lines[0].first.y;
+        const double oz = lines[0].first.z;
+        double maxExtent = 0.0;
+        for (const auto& seg : lines) {
+            maxExtent = std::max(maxExtent, std::abs(double(seg.first.x) - ox));
+            maxExtent = std::max(maxExtent, std::abs(double(seg.first.y) - oy));
+            maxExtent = std::max(maxExtent, std::abs(double(seg.first.z) - oz));
+            maxExtent = std::max(maxExtent, std::abs(double(seg.second.x) - ox));
+            maxExtent = std::max(maxExtent, std::abs(double(seg.second.y) - oy));
+            maxExtent = std::max(maxExtent, std::abs(double(seg.second.z) - oz));
+        }
+        const double cellSize = std::max(double(epsLinear), std::max(1e-6, maxExtent * 1e-12));
+        const double invCell = 1.0 / cellSize;
+        auto keyOf = [&](const Base::Vector3f& p) -> LineCellKey {
+            return LineCellKey {
+                static_cast<int64_t>(std::floor((double(p.x) - ox) * invCell)),
+                static_cast<int64_t>(std::floor((double(p.y) - oy) * invCell)),
+                static_cast<int64_t>(std::floor((double(p.z) - oz) * invCell))
+            };
+        };
 
-        // new polyline
-        std::list<Base::Vector3f> clPoly;
+        std::unordered_map<LineCellKey, std::vector<size_t>, LineCellKeyHash> grid;
+        grid.reserve(lines.size() * 2);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const LineCellKey k1 = keyOf(lines[i].first);
+            grid[k1].push_back(i);
+            const LineCellKey k2 = keyOf(lines[i].second);
+            if (!(k2 == k1)) {
+                grid[k2].push_back(i);
+            }
+        }
 
-        // add first line and delete from the list
-        Base::Vector3f clFront = rclLines.begin()->first;  // current start point of the polyline
-        Base::Vector3f clEnd = rclLines.begin()->second;   // current end point of the polyline
-        clPoly.push_back(clFront);
-        clPoly.push_back(clEnd);
-        rclLines.erase(rclLines.begin());
+        std::vector<uint8_t> used(lines.size(), 0);
+        std::vector<size_t> candidates;
+        std::deque<Base::Vector3f> clPoly;
+        size_t nextSeed = 0;
 
-        // search for the next line on the begin/end of the polyline and add it
-        TCIter pFront, pEnd;
-        bool bFoundLine {};
-        do {
-            float fFrontMin = fMinEps, fEndMin = fMinEps;
-            bool bFrontFirst = false, bEndFirst = false;
-
-            pFront = rclLines.end();
-            pEnd = rclLines.end();
-            bFoundLine = false;
-
-            for (pF = rclLines.begin(); pF != rclLines.end(); ++pF) {
-                if (Base::DistanceP2(clFront, pF->first) < fFrontMin) {
-                    fFrontMin = Base::DistanceP2(clFront, pF->first);
-                    pFront = pF;
-                    bFrontFirst = true;
-                }
-                else if (Base::DistanceP2(clEnd, pF->first) < fEndMin) {
-                    fEndMin = Base::DistanceP2(clEnd, pF->first);
-                    pEnd = pF;
-                    bEndFirst = true;
-                }
-                else if (Base::DistanceP2(clFront, pF->second) < fFrontMin) {
-                    fFrontMin = Base::DistanceP2(clFront, pF->second);
-                    pFront = pF;
-                    bFrontFirst = false;
-                }
-                else if (Base::DistanceP2(clEnd, pF->second) < fEndMin) {
-                    fEndMin = Base::DistanceP2(clEnd, pF->second);
-                    pEnd = pF;
-                    bEndFirst = false;
+        auto gatherAround = [&](const Base::Vector3f& p) {
+            const LineCellKey c = keyOf(p);
+            for (int64_t dx = -1; dx <= 1; ++dx) {
+                for (int64_t dy = -1; dy <= 1; ++dy) {
+                    for (int64_t dz = -1; dz <= 1; ++dz) {
+                        auto it = grid.find(LineCellKey {c.x + dx, c.y + dy, c.z + dz});
+                        if (it == grid.end()) {
+                            continue;
+                        }
+                        for (size_t idx : it->second) {
+                            if (!used[idx]) {
+                                candidates.push_back(idx);
+                            }
+                        }
+                    }
                 }
             }
+        };
 
-            if (pFront != rclLines.end()) {
-                bFoundLine = true;
-                if (bFrontFirst) {
-                    clPoly.push_front(pFront->second);
-                    clFront = pFront->second;
-                }
-                else {
-                    clPoly.push_front(pFront->first);
-                    clFront = pFront->first;
-                }
-
-                rclLines.erase(pFront);
+        while (true) {
+            while (nextSeed < lines.size() && used[nextSeed]) {
+                ++nextSeed;
+            }
+            if (nextSeed >= lines.size()) {
+                break;
             }
 
-            if (pEnd != rclLines.end()) {
-                bFoundLine = true;
-                if (bEndFirst) {
-                    clPoly.push_back(pEnd->second);
-                    clEnd = pEnd->second;
+            // new polyline
+            clPoly.clear();
+            Base::Vector3f clFront = lines[nextSeed].first;
+            Base::Vector3f clEnd = lines[nextSeed].second;
+            clPoly.push_back(clFront);
+            clPoly.push_back(clEnd);
+            used[nextSeed] = 1;
+
+            bool bFoundLine {};
+            do {
+                float fFrontMin = fMinEpsSq, fEndMin = fMinEpsSq;
+                bool bFrontFirst = false, bEndFirst = false;
+                size_t bestFront = lines.size();
+                size_t bestEnd = lines.size();
+                bFoundLine = false;
+
+                candidates.clear();
+                if (fMinEpsSq > 0.0F) {
+                    gatherAround(clFront);
+                    gatherAround(clEnd);
                 }
-                else {
-                    clPoly.push_back(pEnd->first);
-                    clEnd = pEnd->first;
+                if (!candidates.empty()) {
+                    std::sort(candidates.begin(), candidates.end());
+                    candidates.erase(
+                        std::unique(candidates.begin(), candidates.end()),
+                        candidates.end()
+                    );
+                    for (size_t idx : candidates) {
+                        const auto& seg = lines[idx];
+                        const float dFF = Base::DistanceP2(clFront, seg.first);
+                        const float dEF = Base::DistanceP2(clEnd, seg.first);
+                        const float dFS = Base::DistanceP2(clFront, seg.second);
+                        const float dES = Base::DistanceP2(clEnd, seg.second);
+                        if (dFF < fFrontMin) {
+                            fFrontMin = dFF;
+                            bestFront = idx;
+                            bFrontFirst = true;
+                        }
+                        else if (dEF < fEndMin) {
+                            fEndMin = dEF;
+                            bestEnd = idx;
+                            bEndFirst = true;
+                        }
+                        else if (dFS < fFrontMin) {
+                            fFrontMin = dFS;
+                            bestFront = idx;
+                            bFrontFirst = false;
+                        }
+                        else if (dES < fEndMin) {
+                            fEndMin = dES;
+                            bestEnd = idx;
+                            bEndFirst = false;
+                        }
+                    }
                 }
 
-                rclLines.erase(pEnd);
-            }
-        } while (bFoundLine);
+                if (bestFront < lines.size()) {
+                    bFoundLine = true;
+                    if (bFrontFirst) {
+                        clPoly.push_front(lines[bestFront].second);
+                        clFront = lines[bestFront].second;
+                    }
+                    else {
+                        clPoly.push_front(lines[bestFront].first);
+                        clFront = lines[bestFront].first;
+                    }
+                    used[bestFront] = 1;
+                }
 
-        rclPolylines.emplace_back(clPoly.begin(), clPoly.end());
+                if (bestEnd < lines.size()) {
+                    bFoundLine = true;
+                    if (bEndFirst) {
+                        clPoly.push_back(lines[bestEnd].second);
+                        clEnd = lines[bestEnd].second;
+                    }
+                    else {
+                        clPoly.push_back(lines[bestEnd].first);
+                        clEnd = lines[bestEnd].first;
+                    }
+                    used[bestEnd] = 1;
+                }
+            } while (bFoundLine);
+
+            rclPolylines.emplace_back(clPoly.begin(), clPoly.end());
+        }
     }
 
     // remove all polylines with too few length

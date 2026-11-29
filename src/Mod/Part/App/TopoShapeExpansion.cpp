@@ -22,10 +22,13 @@
  *                                                                          *
  ***************************************************************************/
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <sstream>
+#include <unordered_map>
 
 #ifndef _Standard_Version_HeaderFile
 # include <Standard_Version.hxx>
@@ -3262,6 +3265,200 @@ struct EdgePoints
     }
 };
 
+struct SortEdgeCellKey
+{
+    int64_t x, y, z;
+    bool operator==(const SortEdgeCellKey& o) const
+    {
+        return x == o.x && y == o.y && z == o.z;
+    }
+};
+
+struct SortEdgeCellKeyHash
+{
+    size_t operator()(const SortEdgeCellKey& k) const noexcept
+    {
+        uint64_t h = static_cast<uint64_t>(k.x) * 73856093ULL;
+        h ^= static_cast<uint64_t>(k.y) * 19349663ULL;
+        h ^= static_cast<uint64_t>(k.z) * 83492791ULL;
+        h ^= (h >> 33);
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= (h >> 33);
+        return static_cast<size_t>(h);
+    }
+};
+
+class TopoEdgeSpatialHash
+{
+public:
+    TopoEdgeSpatialHash(const std::vector<EdgePoints>& eps, double tol)
+    {
+        if (eps.empty()) {
+            return;
+        }
+        ox = eps[0].v1.X();
+        oy = eps[0].v1.Y();
+        oz = eps[0].v1.Z();
+        double maxExtent = 0.0;
+        for (const auto& ep : eps) {
+            if (ep.closed) {
+                continue;
+            }
+            maxExtent = std::max(maxExtent, std::abs(ep.v1.X() - ox));
+            maxExtent = std::max(maxExtent, std::abs(ep.v1.Y() - oy));
+            maxExtent = std::max(maxExtent, std::abs(ep.v1.Z() - oz));
+            maxExtent = std::max(maxExtent, std::abs(ep.v2.X() - ox));
+            maxExtent = std::max(maxExtent, std::abs(ep.v2.Y() - oy));
+            maxExtent = std::max(maxExtent, std::abs(ep.v2.Z() - oz));
+        }
+        cellSize = std::max(tol, std::max(Precision::Confusion(), maxExtent * 1e-12));
+        invCellSize = 1.0 / cellSize;
+        grid.reserve(eps.size() * 2);
+        for (size_t i = 0; i < eps.size(); ++i) {
+            if (eps[i].closed) {
+                continue;
+            }
+            const SortEdgeCellKey k1 = keyOf(eps[i].v1);
+            grid[k1].push_back(i);
+            const SortEdgeCellKey k2 = keyOf(eps[i].v2);
+            if (!(k2 == k1)) {
+                grid[k2].push_back(i);
+            }
+        }
+    }
+
+    void query(const gp_Pnt& p, const std::vector<uint8_t>& used, std::vector<size_t>& out) const
+    {
+        const SortEdgeCellKey c = keyOf(p);
+        for (int64_t dx = -1; dx <= 1; ++dx) {
+            for (int64_t dy = -1; dy <= 1; ++dy) {
+                for (int64_t dz = -1; dz <= 1; ++dz) {
+                    auto it = grid.find(SortEdgeCellKey {c.x + dx, c.y + dy, c.z + dz});
+                    if (it == grid.end()) {
+                        continue;
+                    }
+                    for (size_t idx : it->second) {
+                        if (!used[idx]) {
+                            out.push_back(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+private:
+    SortEdgeCellKey keyOf(const gp_Pnt& p) const
+    {
+        return SortEdgeCellKey {
+            static_cast<int64_t>(std::floor((p.X() - ox) * invCellSize)),
+            static_cast<int64_t>(std::floor((p.Y() - oy) * invCellSize)),
+            static_cast<int64_t>(std::floor((p.Z() - oz) * invCellSize))
+        };
+    }
+
+    double ox {0.0}, oy {0.0}, oz {0.0};
+    double cellSize {1.0}, invCellSize {1.0};
+    std::unordered_map<SortEdgeCellKey, std::vector<size_t>, SortEdgeCellKeyHash> grid;
+};
+
+template <typename ReverseFn>
+std::deque<TopoShape> extractTopoEdgeChain(
+    const std::vector<EdgePoints>& eps,
+    const TopoEdgeSpatialHash& spatial,
+    std::vector<uint8_t>& used,
+    size_t seedIdx,
+    bool keepOrder,
+    double tol3d,
+    std::list<TopoShape>* eraseFromList,
+    std::vector<size_t>& candidates,
+    ReverseFn&& reverseFn
+)
+{
+    std::deque<TopoShape> sorted;
+    gp_Pnt first = eps[seedIdx].v1;
+    gp_Pnt last = eps[seedIdx].v2;
+
+    sorted.push_back(*eps[seedIdx].edge);
+    used[seedIdx] = 1;
+    if (eraseFromList) {
+        eraseFromList->erase(eps[seedIdx].it);
+    }
+    if (eps[seedIdx].closed) {
+        return sorted;
+    }
+
+    while (true) {
+        candidates.clear();
+        spatial.query(last, used, candidates);
+        spatial.query(first, used, candidates);
+        if (candidates.empty()) {
+            return sorted;
+        }
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+        bool matched = false;
+        for (size_t idx : candidates) {
+            const EdgePoints& ep = eps[idx];
+            if (ep.closed) {
+                continue;
+            }
+            if (keepOrder && sorted.size() == 1) {
+                if (ep.v2.SquareDistance(first) <= tol3d || ep.v1.SquareDistance(first) <= tol3d) {
+                    sorted[0] = reverseFn(sorted[0]);
+                    std::swap(first, last);
+                }
+            }
+
+            if (ep.v1.SquareDistance(last) <= tol3d) {
+                last = ep.v2;
+                sorted.push_back(*ep.edge);
+                used[idx] = 1;
+                if (eraseFromList) {
+                    eraseFromList->erase(ep.it);
+                }
+                matched = true;
+                break;
+            }
+            if (ep.v2.SquareDistance(first) <= tol3d) {
+                sorted.push_front(*ep.edge);
+                first = ep.v1;
+                used[idx] = 1;
+                if (eraseFromList) {
+                    eraseFromList->erase(ep.it);
+                }
+                matched = true;
+                break;
+            }
+            if (ep.v2.SquareDistance(last) <= tol3d) {
+                last = ep.v1;
+                sorted.push_back(reverseFn(*ep.edge));
+                used[idx] = 1;
+                if (eraseFromList) {
+                    eraseFromList->erase(ep.it);
+                }
+                matched = true;
+                break;
+            }
+            if (ep.v1.SquareDistance(first) <= tol3d) {
+                first = ep.v2;
+                sorted.push_front(reverseFn(*ep.edge));
+                used[idx] = 1;
+                if (eraseFromList) {
+                    eraseFromList->erase(ep.it);
+                }
+                matched = true;
+                break;
+            }
+        }
+
+        if (!matched || last.SquareDistance(first) <= tol3d) {
+            return sorted;
+        }
+    }
+}
+
 }  // namespace
 
 TopoShape TopoShape::reverseEdge(const TopoShape& edge)
@@ -3305,85 +3502,30 @@ std::deque<TopoShape> TopoShape::sortEdges(std::list<TopoShape>& edges, bool kee
     }
     double tol3d = tol * tol;
 
-    std::list<EdgePoints> edgePoints;
+    std::vector<EdgePoints> edgePoints;
+    edgePoints.reserve(edges.size());
     for (auto it = edges.begin(); it != edges.end(); ++it) {
         edgePoints.emplace_back(it, tol3d);
     }
 
-    std::deque<TopoShape> sorted;
     if (edgePoints.empty()) {
-        return sorted;
+        return {};
     }
 
-    gp_Pnt first;
-    gp_Pnt last;
-    first = edgePoints.front().v1;
-    last = edgePoints.front().v2;
-
-    sorted.push_back(*edgePoints.front().edge);
-    edges.erase(edgePoints.front().it);
-    if (edgePoints.front().closed) {
-        return sorted;
-    }
-
-    edgePoints.erase(edgePoints.begin());
-
-    while (!edgePoints.empty()) {
-        // search for adjacent edge
-        std::list<EdgePoints>::iterator pEI;
-        for (pEI = edgePoints.begin(); pEI != edgePoints.end(); ++pEI) {
-            if (pEI->closed) {
-                continue;
-            }
-
-            if (keepOrder && sorted.size() == 1) {
-                if (pEI->v2.SquareDistance(first) <= tol3d || pEI->v1.SquareDistance(first) <= tol3d) {
-                    sorted[0] = reverseEdge(sorted[0]);
-                    std::swap(first, last);
-                }
-            }
-
-            if (pEI->v1.SquareDistance(last) <= tol3d) {
-                last = pEI->v2;
-                sorted.push_back(*pEI->edge);
-                edges.erase(pEI->it);
-                edgePoints.erase(pEI);
-                pEI = edgePoints.begin();
-                break;
-            }
-            if (pEI->v2.SquareDistance(first) <= tol3d) {
-                sorted.push_front(*pEI->edge);
-                first = pEI->v1;
-                edges.erase(pEI->it);
-                edgePoints.erase(pEI);
-                pEI = edgePoints.begin();
-                break;
-            }
-            if (pEI->v2.SquareDistance(last) <= tol3d) {
-                last = pEI->v1;
-                sorted.push_back(reverseEdge(*pEI->edge));
-                edges.erase(pEI->it);
-                edgePoints.erase(pEI);
-                pEI = edgePoints.begin();
-                break;
-            }
-            if (pEI->v1.SquareDistance(first) <= tol3d) {
-                first = pEI->v2;
-                sorted.push_front(reverseEdge(*pEI->edge));
-                edges.erase(pEI->it);
-                edgePoints.erase(pEI);
-                pEI = edgePoints.begin();
-                break;
-            }
-        }
-
-        if ((pEI == edgePoints.end()) || (last.SquareDistance(first) <= tol3d)) {
-            // no adjacent edge found or polyline is closed
-            return sorted;
-        }
-    }
-
-    return sorted;
+    TopoEdgeSpatialHash spatial(edgePoints, tol);
+    std::vector<uint8_t> used(edgePoints.size(), 0);
+    std::vector<size_t> candidates;
+    return extractTopoEdgeChain(
+        edgePoints,
+        spatial,
+        used,
+        0,
+        keepOrder,
+        tol3d,
+        &edges,
+        candidates,
+        [](const TopoShape& e) { return TopoShape::reverseEdge(e); }
+    );
 }
 
 TopoShape& TopoShape::makeElementOrderedWires(
@@ -3399,6 +3541,7 @@ TopoShape& TopoShape::makeElementOrderedWires(
     if (tol < Precision::Confusion()) {
         tol = Precision::Confusion();
     }
+    double tol3d = tol * tol;
 
     std::vector<TopoShape> wires;
     std::list<TopoShape> edgeList;
@@ -3409,10 +3552,37 @@ TopoShape& TopoShape::makeElementOrderedWires(
         edgeList.push_back(edge);
     }
 
-    while (!edgeList.empty()) {
+    // Build spatial hash ONCE across all edges so multi-wire extraction is O(E) instead of O(W*E)
+    std::vector<EdgePoints> edgePoints;
+    edgePoints.reserve(edgeList.size());
+    for (auto it = edgeList.begin(); it != edgeList.end(); ++it) {
+        edgePoints.emplace_back(it, tol3d);
+    }
+    TopoEdgeSpatialHash spatial(edgePoints, tol);
+    std::vector<uint8_t> used(edgePoints.size(), 0);
+    std::vector<size_t> candidates;
+    size_t nextSeed = 0;
+
+    while (true) {
+        while (nextSeed < edgePoints.size() && used[nextSeed]) {
+            ++nextSeed;
+        }
+        if (nextSeed >= edgePoints.size()) {
+            break;
+        }
         BRepBuilderAPI_MakeWire mkWire;
         std::vector<TopoShape> edges;
-        for (auto& edge : sortEdges(edgeList, true, tol)) {
+        for (auto& edge : extractTopoEdgeChain(
+                 edgePoints,
+                 spatial,
+                 used,
+                 nextSeed,
+                 true,
+                 tol3d,
+                 nullptr,
+                 candidates,
+                 [](const TopoShape& e) { return TopoShape::reverseEdge(e); }
+             )) {
             edges.push_back(edge);
             mkWire.Add(TopoDS::Edge(edge.getShape()));
             // MakeWire will replace vertex of connected edge, which
