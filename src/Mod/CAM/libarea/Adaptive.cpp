@@ -530,25 +530,118 @@ std::ostream& operator<<(std::ostream& s, const BoundBox& p)
 
 int getPathNestingLevel(const Path64& path, const Paths64& paths)
 {
+    if (path.empty()) {
+        return 0;
+    }
+    const Point64& pt = path.front();
     int nesting = 0;
     for (const auto& other : paths) {
-        if (!path.empty() && PointInPolygon(path.front(), other) != PointInPolygonResult::IsOutside) {
+        if (other.empty()) {
+            continue;
+        }
+        if (PointInPolygon(pt, other) != PointInPolygonResult::IsOutside) {
             nesting++;
         }
     }
     return nesting;
 }
 
-void appendDirectChildPaths(Paths64& outPaths, const Path64& path, const Paths64& paths)
+std::vector<int> computePathNestingLevels(const Paths64& paths)
 {
-    int nesting = getPathNestingLevel(path, paths);
-    for (const auto& other : paths) {
-        if (!path.empty() && !other.empty()
-            && PointInPolygon(other.front(), path) != PointInPolygonResult::IsOutside) {
-            if (getPathNestingLevel(other, paths) == nesting + 1) {
-                outPaths.push_back(other);
+    const size_t n = paths.size();
+    std::vector<int> levels(n, 0);
+    if (n == 0) {
+        return levels;
+    }
+
+    std::vector<BoundBox> boxes(n);
+    std::vector<std::pair<int64_t, size_t>> ptsByX;
+    ptsByX.reserve(n);
+
+    for (size_t i = 0; i < n; ++i) {
+        const Path64& p = paths[i];
+        if (p.empty()) {
+            continue;
+        }
+        boxes[i].SetFirstPoint(p.front());
+        for (size_t k = 1; k < p.size(); ++k) {
+            boxes[i].AddPoint(p[k]);
+        }
+        ptsByX.emplace_back(p.front().x, i);
+    }
+
+    std::sort(
+        ptsByX.begin(),
+        ptsByX.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; }
+    );
+
+    for (size_t j = 0; j < n; ++j) {
+        const Path64& poly = paths[j];
+        if (poly.empty()) {
+            continue;
+        }
+        const BoundBox& box = boxes[j];
+        auto itLo = std::lower_bound(
+            ptsByX.begin(),
+            ptsByX.end(),
+            box.minX,
+            [](const std::pair<int64_t, size_t>& elem, int64_t x) { return elem.first < x; }
+        );
+        for (auto it = itLo; it != ptsByX.end() && it->first <= box.maxX; ++it) {
+            const size_t i = it->second;
+            const Point64& pt = paths[i].front();
+            if (pt.y < box.minY || pt.y > box.maxY) {
+                continue;
+            }
+            if (i == j || PointInPolygon(pt, poly) != PointInPolygonResult::IsOutside) {
+                levels[i]++;
             }
         }
+    }
+    return levels;
+}
+
+void appendDirectChildPaths(Paths64& outPaths, const Path64& path, const Paths64& paths)
+{
+    if (path.empty() || paths.empty()) {
+        return;
+    }
+    BoundBox pathBox;
+    pathBox.SetFirstPoint(path.front());
+    for (size_t i = 1; i < path.size(); ++i) {
+        pathBox.AddPoint(path[i]);
+    }
+    const int nesting = getPathNestingLevel(path, paths);
+    const std::vector<int> levels = computePathNestingLevels(paths);
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const Path64& other = paths[i];
+        if (other.empty() || levels[i] != nesting + 1) {
+            continue;
+        }
+        const Point64& pt = other.front();
+        if (pt.x < pathBox.minX || pt.x > pathBox.maxX || pt.y < pathBox.minY || pt.y > pathBox.maxY) {
+            continue;
+        }
+        if (PointInPolygon(pt, path) != PointInPolygonResult::IsOutside) {
+            outPaths.push_back(other);
+        }
+    }
+}
+
+void collectToolBoundComponents(const PolyPath64& node, std::vector<Paths64>& outComponents)
+{
+    for (const auto& child : node) {
+        if (!child->IsHole()) {
+            Paths64 comp;
+            comp.reserve(1 + child->Count());
+            comp.push_back(child->Polygon());
+            for (const auto& hole : *child) {
+                comp.push_back(hole->Polygon());
+            }
+            outComponents.push_back(std::move(comp));
+        }
+        collectToolBoundComponents(*child, outComponents);
     }
 }
 
@@ -2778,11 +2871,13 @@ std::list<AdaptiveOutput> Adaptive2d::Execute(
     }
 
     // 2) Fix input path orientation
-    for (Path64& inputPath : inputPaths) {
-        // nesting count includes self, so odd is positive orientation
-        int nesting = getPathNestingLevel(inputPath, inputPaths);
-        if ((nesting % 2 == 1) ^ IsPositive(inputPath)) {
-            std::reverse(inputPath.begin(), inputPath.end());
+    {
+        const std::vector<int> inputLevels = computePathNestingLevels(inputPaths);
+        for (size_t i = 0; i < inputPaths.size(); ++i) {
+            // nesting count includes self, so odd is positive orientation
+            if ((inputLevels[i] % 2 == 1) ^ IsPositive(inputPaths[i])) {
+                std::reverse(inputPaths[i].begin(), inputPaths[i].end());
+            }
         }
     }
 
@@ -3163,44 +3258,14 @@ std::list<AdaptiveOutput> Adaptive2d::Execute(
         pt.z = (edge1HasZ1 || edge2HasZ1) ? 1 : 0;
     });
 
-    Paths64 toolBounds;
-    clipof.Execute(-(toolRadiusScaled + finishPassOffsetScaled), toolBounds);
+    PolyTree64 toolBoundsTree;
+    clipof.Execute(-(toolRadiusScaled + finishPassOffsetScaled), toolBoundsTree);
 
-    // 7) Loop over connected components of toolBounds
-    //
-    // The main adaptive algorithm (ProcessPolyNode) is run on one connected component at a time
-    // to facilitate considering a helix-down entrance exclusively for the initial engagement of
-    // each component and using entrances from the cleared area for all subsequent reengagements.
-    //
-    // Note that connectivity here is determined based on the toolBounds representation, which
-    // indicates where the tool center is allowed to be. If two regions are connected only by
-    // narrow channels that do not fit the tool, they will be split up for independent processing
-    // here. This guarantees that the region provided to ProcessPolyNode can be fully cleared by
-    // repeated reengagement from the cleared area after the initial entrance (which may require
-    // helixing down).
-    //
-    // When we loop over toolBounds, we look for outer boundaries only. When we find one, we also
-    // accumulate all top-level holes inside of them. The boundary path and immediate hole paths are
-    // processed together. Any further-nested paths (i.e. appearing inside a hole) will be processed
-    // in a separate iteration of the loop.
-    for (const auto& current : toolBounds) {
-        // Nesting counts itself and the number of polygons containing it, so nesting % 2 == 1
-        // specifies exterior boundaries and nesting % 2 == 0 specifies holes
-        int nesting = getPathNestingLevel(current, toolBounds);
-        if (nesting % 2 != 0) {
-            // current is an exterior boundary; now find all the holes directly inside it
-            Paths64 currentTBP;
-            currentTBP.push_back(current);
-
-            for (size_t iother = 0; iother < toolBounds.size(); iother++) {
-                const auto& other = toolBounds[iother];
-
-                if (PointInPolygon(other.front(), current) != PointInPolygonResult::IsOutside) {
-                    if (getPathNestingLevel(other, toolBounds) == nesting + 1) {
-                        currentTBP.push_back(other);
-                    }
-                }
-            }
+    // 7) Loop over connected components of toolBounds (directly from Clipper2 PolyTree64)
+    std::vector<Paths64> toolBoundComponents;
+    collectToolBoundComponents(toolBoundsTree, toolBoundComponents);
+    for (const Paths64& currentTBP : toolBoundComponents) {
+        {
 
             // 8) finishingPass = offset(currentTBP, finishingThickness)
             //
@@ -5789,8 +5854,10 @@ void Adaptive2d::ProcessPolyNode(
         // update tool bound paths to correspond to the finishing paths instead of the interior
         {
             Paths64 tbpModified;
-            for (const Path64& fp : finishingPaths) {
-                int offset = (getPathNestingLevel(fp, finishingPaths) % 2 == 1) ? 3 : -3;
+            const std::vector<int> fpLevels = computePathNestingLevels(finishingPaths);
+            for (size_t i = 0; i < finishingPaths.size(); ++i) {
+                const Path64& fp = finishingPaths[i];
+                int offset = (fpLevels[i] % 2 == 1) ? 3 : -3;
                 Paths64 out = OffsetPath(fp, offset);
 
                 bool orientation = IsPositive(fp);
