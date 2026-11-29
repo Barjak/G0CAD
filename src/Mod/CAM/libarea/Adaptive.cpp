@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -1358,64 +1359,128 @@ void DeduplicatePaths(const Paths64& inputs, Paths64& outputs)
 void ConnectPaths(Paths64 input, Paths64& output)
 {
     output.clear();
-    bool newPath = true;
-    Path64 joined;
-    while (!input.empty()) {
-        if (newPath) {
-            if (!joined.empty()) {
-                output.push_back(joined);
-            }
-            joined.clear();
-            for (auto pt : input.front()) {
-                joined.push_back(pt);
-            }
-            input.erase(input.begin());
-            newPath = false;
+    const size_t nPaths = input.size();
+    if (nPaths == 0) {
+        return;
+    }
+
+    const int64_t cellSize = max<int64_t>(1, int64_t(ceil(sqrt(double(SAME_POINT_TOL_SQRD_SCALED)))));
+    auto cellCoord = [cellSize](int64_t v) -> int64_t {
+        return (v >= 0) ? (v / cellSize) : ((v - cellSize + 1) / cellSize);
+    };
+    auto cellKey = [](int64_t cx, int64_t cy) -> uint64_t {
+        return (uint64_t(cx) << 32) ^ uint32_t(cy);
+    };
+
+    std::unordered_map<uint64_t, std::vector<size_t>> endpointGrid;
+    endpointGrid.reserve(nPaths * 2);
+    std::vector<uint8_t> used(nPaths, 0);
+    for (size_t i = 0; i < nPaths; ++i) {
+        if (input[i].empty()) {
+            used[i] = 1;
+            continue;
         }
-        bool anyMatch = false;
-        for (size_t i = 0; i < input.size(); i++) {
-            Path64& n = input.at(i);
-            if (DistanceSqrd(n.front(), joined.back()) < SAME_POINT_TOL_SQRD_SCALED) {
-                for (auto pt : n) {
-                    joined.push_back(pt);
-                }
-                input.erase(input.begin() + i);
-                anyMatch = true;
-                break;
-            }
-            else if (DistanceSqrd(n.back(), joined.back()) < SAME_POINT_TOL_SQRD_SCALED) {
-                std::reverse(n.begin(), n.end());
-                for (auto pt : n) {
-                    joined.push_back(pt);
-                }
-                input.erase(input.begin() + i);
-                anyMatch = true;
-                break;
-            }
-            else if (DistanceSqrd(n.front(), joined.front()) < SAME_POINT_TOL_SQRD_SCALED) {
-                for (auto pt : n) {
-                    joined.insert(joined.begin(), pt);
-                }
-                input.erase(input.begin() + i);
-                anyMatch = true;
-                break;
-            }
-            else if (DistanceSqrd(n.back(), joined.front()) < SAME_POINT_TOL_SQRD_SCALED) {
-                std::reverse(n.begin(), n.end());
-                for (auto pt : n) {
-                    joined.insert(joined.begin(), pt);
-                }
-                input.erase(input.begin() + i);
-                anyMatch = true;
-                break;
-            }
-        }
-        if (!anyMatch) {
-            newPath = true;
+        const Point64& pFront = input[i].front();
+        const Point64& pBack = input[i].back();
+        const uint64_t kFront = cellKey(cellCoord(pFront.x), cellCoord(pFront.y));
+        endpointGrid[kFront].push_back(i);
+        const uint64_t kBack = cellKey(cellCoord(pBack.x), cellCoord(pBack.y));
+        if (kBack != kFront) {
+            endpointGrid[kBack].push_back(i);
         }
     }
-    if (!joined.empty()) {
-        output.push_back(joined);
+
+    std::vector<size_t> candidates;
+    std::deque<Point64> joined;
+    size_t nextUnused = 0;
+
+    auto gatherCandidates = [&](const Point64& pt) {
+        const int64_t cx = cellCoord(pt.x);
+        const int64_t cy = cellCoord(pt.y);
+        for (int64_t dx = -1; dx <= 1; ++dx) {
+            for (int64_t dy = -1; dy <= 1; ++dy) {
+                auto it = endpointGrid.find(cellKey(cx + dx, cy + dy));
+                if (it == endpointGrid.end()) {
+                    continue;
+                }
+                for (size_t idx : it->second) {
+                    if (!used[idx]) {
+                        candidates.push_back(idx);
+                    }
+                }
+            }
+        }
+    };
+
+    while (true) {
+        while (nextUnused < nPaths && used[nextUnused]) {
+            ++nextUnused;
+        }
+        if (nextUnused >= nPaths) {
+            break;
+        }
+
+        joined.clear();
+        const Path64& seed = input[nextUnused];
+        used[nextUnused] = 1;
+        for (const Point64& pt : seed) {
+            joined.push_back(pt);
+        }
+
+        while (true) {
+            candidates.clear();
+            gatherCandidates(joined.back());
+            gatherCandidates(joined.front());
+            if (candidates.empty()) {
+                break;
+            }
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+            bool anyMatch = false;
+            for (size_t idx : candidates) {
+                const Path64& n = input[idx];
+                if (DistanceSqrd(n.front(), joined.back()) < SAME_POINT_TOL_SQRD_SCALED) {
+                    for (const Point64& pt : n) {
+                        joined.push_back(pt);
+                    }
+                    used[idx] = 1;
+                    anyMatch = true;
+                    break;
+                }
+                else if (DistanceSqrd(n.back(), joined.back()) < SAME_POINT_TOL_SQRD_SCALED) {
+                    for (auto it = n.rbegin(); it != n.rend(); ++it) {
+                        joined.push_back(*it);
+                    }
+                    used[idx] = 1;
+                    anyMatch = true;
+                    break;
+                }
+                else if (DistanceSqrd(n.front(), joined.front()) < SAME_POINT_TOL_SQRD_SCALED) {
+                    for (const Point64& pt : n) {
+                        joined.push_front(pt);
+                    }
+                    used[idx] = 1;
+                    anyMatch = true;
+                    break;
+                }
+                else if (DistanceSqrd(n.back(), joined.front()) < SAME_POINT_TOL_SQRD_SCALED) {
+                    for (auto it = n.rbegin(); it != n.rend(); ++it) {
+                        joined.push_front(*it);
+                    }
+                    used[idx] = 1;
+                    anyMatch = true;
+                    break;
+                }
+            }
+            if (!anyMatch) {
+                break;
+            }
+        }
+
+        if (!joined.empty()) {
+            output.emplace_back(joined.begin(), joined.end());
+        }
     }
 }
 
@@ -1522,7 +1587,8 @@ public:
         cellW = max<int64_t>(1, (box.maxX - box.minX) / n + 1);
         cellH = max<int64_t>(1, (box.maxY - box.minY) / n + 1);
         edges.clear();
-        for (const Path64& poly : polys) {
+        for (size_t pIdx = 0; pIdx < polys.size(); pIdx++) {
+            const Path64& poly = polys[pIdx];
             const size_t m = poly.size();
             if (m < 2) {
                 continue;
@@ -1535,14 +1601,14 @@ public:
                         || (a.y == b.y && (a.y == box.minY || a.y == box.maxY)))) {
                     continue;
                 }
-                edges.emplace_back(a, b);
+                edges.push_back(EdgeInfo {a, b, pIdx, i});
             }
         }
         cells.assign(size_t(n) * n, {});
         for (size_t e = 0; e < edges.size(); e++) {
             int x0, y0, x1, y1;
-            cellOf(edges[e].first, x0, y0);
-            cellOf(edges[e].second, x1, y1);
+            cellOf(edges[e].a, x0, y0);
+            cellOf(edges[e].b, x1, y1);
             for (int y = min(y0, y1); y <= max(y0, y1); y++) {
                 for (int x = min(x0, x1); x <= max(x0, x1); x++) {
                     cells[size_t(y) * n + x].push_back(int(e));
@@ -1592,8 +1658,74 @@ public:
                         double par;
                         best = min(
                             best,
-                            DistancePointToLineSegSquared(edges[e].first, edges[e].second, p, clp, par)
+                            DistancePointToLineSegSquared(edges[e].a, edges[e].b, p, clp, par)
                         );
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    // Exact nearest edge query matching DistancePointToPathsSqrd (including tie-breaking by path/seg index)
+    double NearestEdge(
+        const Point64& p,
+        Point64& closestPointOnPath,
+        size_t& clpPathIndex,
+        size_t& clpSegmentIndex,
+        double& clpParameter
+    ) const
+    {
+        if (edges.empty()) {
+            return __DBL_MAX__;
+        }
+        int cx, cy;
+        cellOf(p, cx, cy);
+        double best = __DBL_MAX__;
+        size_t bestPath = SIZE_MAX;
+        size_t bestSeg = SIZE_MAX;
+        stampCounter++;
+        const double cellMin = double(min(cellW, cellH));
+        for (int r = 0;; r++) {
+            const double ringMin = r > 0 ? (r - 1) * cellMin : 0;
+            if (best < __DBL_MAX__ && ringMin * ringMin > best) {
+                break;
+            }
+            const int y0 = cy - r, y1 = cy + r, x0 = cx - r, x1 = cx + r;
+            if (y0 < 0 && y1 >= n && x0 < 0 && x1 >= n) {
+                break;
+            }
+            for (int y = y0; y <= y1; y++) {
+                if (y < 0 || y >= n) {
+                    continue;
+                }
+                const bool edgeRow = (y == y0 || y == y1);
+                for (int x = x0; x <= x1; x += (edgeRow ? 1 : (x1 - x0 > 0 ? x1 - x0 : 1))) {
+                    if (x < 0 || x >= n) {
+                        continue;
+                    }
+                    for (int e : cells[size_t(y) * n + x]) {
+                        if (stamp[e] == stampCounter) {
+                            continue;
+                        }
+                        stamp[e] = stampCounter;
+                        const EdgeInfo& ei = edges[e];
+                        Point64 clp;
+                        double par;
+                        const double distSq
+                            = DistancePointToLineSegSquared(ei.a, ei.b, p, clp, par);
+                        if (distSq < best
+                            || (distSq == best
+                                && (ei.pathIdx < bestPath
+                                    || (ei.pathIdx == bestPath && ei.segIdx < bestSeg)))) {
+                            best = distSq;
+                            bestPath = ei.pathIdx;
+                            bestSeg = ei.segIdx;
+                            closestPointOnPath = clp;
+                            clpPathIndex = ei.pathIdx;
+                            clpSegmentIndex = ei.segIdx;
+                            clpParameter = par;
+                        }
                     }
                 }
             }
@@ -1648,8 +1780,8 @@ public:
         int crossings = 0;
         if (c.x != p.x || c.y != p.y) {
             for (int e : cells[ci]) {
-                const Point64& u = edges[e].first;
-                const Point64& v = edges[e].second;
+                const Point64& u = edges[e].a;
+                const Point64& v = edges[e].b;
                 if ((OrientSign(c, p, u) > 0) == (OrientSign(c, p, v) > 0)) {
                     continue;
                 }
@@ -1659,6 +1791,29 @@ public:
             }
         }
         return (parity[ci] ^ (crossings & 1)) == 1;
+    }
+
+    // Exact even-odd check; sets onEdge = 1 if p lies on a cell edge or cell is too tiny to nudge safely
+    bool InsideExact(const Point64& p, int& onEdge) const
+    {
+        onEdge = 0;
+        if (cellW <= 16 || cellH <= 16) {
+            onEdge = 1;
+            return false;
+        }
+        int cx, cy;
+        cellOf(p, cx, cy);
+        const size_t ci = size_t(cy) * n + cx;
+        for (int e : cells[ci]) {
+            const Point64& u = edges[e].a;
+            const Point64& v = edges[e].b;
+            if (OrientSign(u, v, p) == 0 && p.x >= min(u.x, v.x) && p.x <= max(u.x, v.x)
+                && p.y >= min(u.y, v.y) && p.y <= max(u.y, v.y)) {
+                onEdge = 1;
+                return false;
+            }
+        }
+        return Inside(p);
     }
 
     // true if any edge is nearer than sqrt(limitSqrd) to segment ab
@@ -1679,7 +1834,7 @@ public:
                         continue;
                     }
                     stamp[e] = stampCounter;
-                    if (SegmentSegmentDistSqrd(a, b, edges[e].first, edges[e].second) < limitSqrd) {
+                    if (SegmentSegmentDistSqrd(a, b, edges[e].a, edges[e].b) < limitSqrd) {
                         return true;
                     }
                 }
@@ -1694,6 +1849,14 @@ public:
     }
 
 private:
+    struct EdgeInfo
+    {
+        Point64 a;
+        Point64 b;
+        size_t pathIdx;
+        size_t segIdx;
+    };
+
     void cellOf(const Point64& p, int& x, int& y) const
     {
         x = int(max<int64_t>(0, min<int64_t>(n - 1, (p.x - minX) / cellW)));
@@ -1722,13 +1885,111 @@ private:
 
     int n = 64;
     int64_t minX = 0, minY = 0, cellW = 1, cellH = 1;
-    std::vector<std::pair<Point64, Point64>> edges;
+    std::vector<EdgeInfo> edges;
     std::vector<std::vector<int>> cells;
     mutable std::vector<signed char> parity;
     mutable std::vector<Point64> centre;
     mutable std::vector<unsigned> stamp;
     mutable unsigned stampCounter = 0;
     const Paths64* polys = nullptr;
+};
+
+// Spatial index over toolBoundPaths for O(1)-amortized containment and nearest-edge queries
+class ToolBoundIndex
+{
+public:
+    void Build(const Paths64& paths, int64_t toolRadiusScaled)
+    {
+        polys = &paths;
+        pathBoxes.clear();
+        pathBoxes.reserve(paths.size());
+        hasBox = false;
+        size_t totalVerts = 0;
+        for (const Path64& p : paths) {
+            totalVerts += p.size();
+            if (p.empty()) {
+                pathBoxes.emplace_back();
+                continue;
+            }
+            BoundBox pb(p.front());
+            for (size_t i = 1; i < p.size(); ++i) {
+                pb.AddPoint(p[i]);
+            }
+            pathBoxes.push_back(pb);
+            if (!hasBox) {
+                overallBox = pb;
+                hasBox = true;
+            }
+            else {
+                overallBox.AddPoint(Point64(pb.minX, pb.minY));
+                overallBox.AddPoint(Point64(pb.maxX, pb.maxY));
+            }
+        }
+        useGrid = hasBox && totalVerts >= 64;
+        if (useGrid) {
+            const int64_t extent
+                = max(overallBox.maxX - overallBox.minX, overallBox.maxY - overallBox.minY);
+            const int cells = int(
+                max<int64_t>(32, min<int64_t>(256, extent / max<int64_t>(1, toolRadiusScaled)))
+            );
+            grid.Build(paths, overallBox, false, cells);
+        }
+    }
+
+    bool IsWithin(const Point64& pt) const
+    {
+        if (!hasBox || !overallBox.Contains(BoundBox(pt))) {
+            return false;
+        }
+        if (useGrid) {
+            int onEdge = 0;
+            const bool inside = grid.InsideExact(pt, onEdge);
+            if (!onEdge) {
+                return inside;
+            }
+        }
+        bool inside = false;
+        const BoundBox ptBB(pt);
+        for (size_t i = 0; i < polys->size(); ++i) {
+            if (!(*polys)[i].empty() && pathBoxes[i].Contains(ptBB)
+                && PointInPolygon(pt, (*polys)[i]) != PointInPolygonResult::IsOutside) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+    double NearestSqrd(
+        const Point64& pt,
+        Point64& closestPointOnPath,
+        size_t& clpPathIndex,
+        size_t& clpSegmentIndex,
+        double& clpParameter
+    ) const
+    {
+        if (!hasBox) {
+            return __DBL_MAX__;
+        }
+        if (useGrid && !grid.Empty()) {
+            return grid.NearestEdge(pt, closestPointOnPath, clpPathIndex, clpSegmentIndex, clpParameter);
+        }
+        return DistancePointToPathsSqrd(
+            *polys,
+            pt,
+            closestPointOnPath,
+            clpPathIndex,
+            clpSegmentIndex,
+            clpParameter
+        );
+    }
+
+private:
+    const Paths64* polys = nullptr;
+    std::vector<BoundBox> pathBoxes;
+    BoundBox overallBox;
+    EdgeGrid grid;
+    bool hasBox = false;
+    bool useGrid = false;
 };
 
 // Clip a set of closed paths (Clipper union output, even-odd/non-zero equivalent) to an
@@ -3095,8 +3356,7 @@ std::list<AdaptiveOutput> Adaptive2d::Execute(
             offset = -offset;
         }
 
-        Paths64 fullPaths;
-
+        Paths64 allRings;
         for (Path64& inputPath : inputPaths) {
             Paths64 offsetPaths = OffsetPath(inputPath, offset);
 
@@ -3113,8 +3373,15 @@ std::list<AdaptiveOutput> Adaptive2d::Execute(
                 }
                 clips.push_back(offsetPath);
             }
-            fullPaths = Union(fullPaths, clips, FillRule::EvenOdd);
+            // Normalize each profiling ring individually (CCW outer +1, CW hole -1) so a single
+            // NonZero union across all rings computes exact U_i R_i without EvenOdd overlap cancellation
+            Paths64 ring = Union(clips, FillRule::EvenOdd);
+            for (Path64& rp : ring) {
+                allRings.push_back(std::move(rp));
+            }
         }
+        Paths64 fullPaths
+            = inputPaths.size() <= 1 ? std::move(allRings) : Union(allRings, FillRule::NonZero);
 
         inputPaths = fullPaths;
         svgInfo.step4Paths = fullPaths;
@@ -5091,6 +5358,9 @@ void Adaptive2d::ProcessPolyNode(
     ClearedArea clearedBeforePass(toolRadiusScaled);
     clearedBeforePass.SetClearedPaths(cleared.GetCleared());
 
+    ToolBoundIndex toolBoundIndex;
+    toolBoundIndex.Build(toolBoundPaths, toolRadiusScaled);
+
     PointD lastExpandToolDir = toolDir;
 
     const auto iterateNextStep = [&](const Point64& toolPos, const PointD& toolDir, bool warnRotate) {
@@ -5101,7 +5371,7 @@ void Adaptive2d::ProcessPolyNode(
         Perf_DistanceToBoundary.Start();
 
         double distanceToBoundary = sqrt(
-            DistancePointToPathsSqrd(toolBoundPaths, toolPos, clp, clpPathIndex, clpSegmentIndex, clpParameter)
+            toolBoundIndex.NearestSqrd(toolPos, clp, clpPathIndex, clpSegmentIndex, clpParameter)
         );
         PointD boundaryDir = GetPathDirectionV(toolBoundPaths[clpPathIndex], clpSegmentIndex);
 
@@ -5319,7 +5589,7 @@ void Adaptive2d::ProcessPolyNode(
                 }
                 rotateIncrement = (delta > 0 ? 1 : -1) * std::numbers::pi / 90;
             }
-            while (!IsPointWithinCutRegion(toolBoundPaths, newToolPos) && rotateStep < 180) {
+            while (!toolBoundIndex.IsWithin(newToolPos) && rotateStep < 180) {
                 rotateStep++;
                 // if new tool pos. outside boundary rotate until back in
                 recalcArea = true;
@@ -5995,7 +6265,7 @@ void Adaptive2d::ProcessPolyNode(
             // check if there are any uncleared area left
             Paths64 remaining;
             for (const Path64& p : cleared.GetCleared()) {
-                if (!p.empty() && IsPointWithinCutRegion(toolBoundPaths, p.front())
+                if (!p.empty() && toolBoundIndex.IsWithin(p.front())
                     && DistancePointToPathsSqrd(
                            boundPaths,
                            p.front(),
@@ -6069,6 +6339,7 @@ void Adaptive2d::ProcessPolyNode(
             }
 
             toolBoundPaths = tbpModified;
+            toolBoundIndex.Build(toolBoundPaths, toolRadiusScaled);
         }
 
         // Split finishingPaths into closed (all Z=1) and open (partial Z=1) paths
