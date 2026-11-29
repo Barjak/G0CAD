@@ -154,6 +154,9 @@ private:
 
     SoIndexedFaceSet* overlayFaceSet {nullptr};
     std::vector<int32_t> overlayCoordIndex;
+    mutable std::vector<int32_t> partPrefixSums;
+    mutable SbUniqueId partPrefixNodeId {0};
+    mutable bool partPrefixMonotonic {false};
 
     // backreference to viewprovider that owns this node
     ViewProviderPartExt* viewProvider = nullptr;

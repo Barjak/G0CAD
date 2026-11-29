@@ -70,6 +70,9 @@ class GCodeEditorDialog(QtGui.QDialog):
         self.tc = toolControllerForOp(PathObj)
         self.tool = getattr(self.tc, "Tool", None)
         self.toolInitVisibility = getattr(self.tool, "Visibility", False)  # keep tool visibility
+        self._rawPositions = self._buildPositionCache(self.rawCommands)
+        self._placedPositions = self._buildPositionCache(self.commands)
+        self._baseToolTip = self._buildBaseToolTip()
 
         self.units = (
             "imperial"
@@ -218,6 +221,49 @@ class GCodeEditorDialog(QtGui.QDialog):
         if self.tool:
             self.tool.Visibility = self.toolInitVisibility  # restore tool visibility
 
+    @staticmethod
+    def _buildPositionCache(commands):
+        """Precompute cumulative (x, y, z) at every command row in O(N) for O(1) cursor lookup."""
+        x = 0
+        y = 0
+        z = 0
+        positions = []
+        for cmd in commands:
+            if cmd.x is not None:
+                x = cmd.x
+            if cmd.y is not None:
+                y = cmd.y
+            if cmd.z is not None:
+                z = cmd.z
+            positions.append((x, y, z))
+        return positions
+
+    def _buildBaseToolTip(self):
+        """Precompute static operation tooltip (including Path.Length) once instead of per cursor move."""
+        toolTipStr = f"Operation: {self.pathObj.Label}\n"
+        if self.pathObj.Label != self.pathObj.Name:
+            toolTipStr = f"Operation: {self.pathObj.Label} ({self.pathObj.Name})\n"
+        toolTipStr += f"\nNumber commands: {self.pathObj.Path.Size}\n"
+        toolTipStr += f"Path length: {self.getWithUnits(self.pathObj.Path.Length)}\n"
+        toolTipStr += f"Cycle time: {getattr(self.pathObj, 'CycleTime', 'N/A')}\n"
+        if self.tc:
+            toolTipStr += f"\nTool number: {self.tc.ToolNumber}\n"
+            tcStr = self.tc.Label
+            if self.tc.Label != self.tc.Name:
+                tcStr = f"{self.tc.Label} ({self.tc.Name})"
+            toolTipStr += f"Tool controller: {tcStr}\n"
+            toolStr = self.tool.Label
+            if self.tool.Label != self.tool.Name:
+                toolStr = f"{self.tool.Label} ({self.tool.Name})"
+            toolTipStr += f"Tool: {toolStr}\n"
+            diaStr = "N/A"
+            if d := getattr(self.tool, "Diameter", None):
+                diaStr = self.getWithUnits(d)
+            toolTipStr += f"Tool diameter: {diaStr}\n"
+        else:
+            toolTipStr += "\nTool controller: N/A\n"
+        return toolTipStr
+
     def getWithUnits(self, value):
         return FreeCAD.Units.Quantity(value, FreeCAD.Units.Length).getUserPreferred()[0]
 
@@ -231,10 +277,13 @@ class GCodeEditorDialog(QtGui.QDialog):
         cursor.setPosition(ep)
         endrow = cursor.blockNumber()
 
-        # Derive the starting position for the first selected command. The
-        # rows of the listing and of the stored path correspond one to one;
-        # the highlight takes the stored commands, in the operation's frame.
-        x, y, z = self.getPosition(self.rawCommands[max(0, startrow - 1) :: -1])
+        # Derive the starting position for the first selected command in O(1)
+        # without slicing/copying self.rawCommands.
+        if self._rawPositions:
+            pos_idx = min(max(0, startrow - 1), len(self._rawPositions) - 1)
+            x, y, z = self._rawPositions[pos_idx]
+        else:
+            x = y = z = 0
         selCommands = self.commands[startrow : endrow + 1]
         firstrapid = Path.Command("G0", {"X": x, "Y": y, "Z": z})
         selectionCommands = [firstrapid] + self.rawCommands[startrow : endrow + 1]
@@ -245,34 +294,14 @@ class GCodeEditorDialog(QtGui.QDialog):
 
         if not self.chkRaw.isChecked() and len(selCommands) <= 50 and sp != ep:
             # Set raw gcode as tooltip
-            toolTipStr = ""
             numLen = len(str(startrow + 1)) + 3
-            for i, cmd in enumerate(selCommands, startrow + 1):
-                toolTipStr += f"{i:<{numLen}}{cmd.toGCode()}\n"
+            toolTipStr = "".join(
+                f"{i:<{numLen}}{cmd.toGCode()}\n"
+                for i, cmd in enumerate(selCommands, startrow + 1)
+            )
         else:
-            # Set path object data as tooltip
-            toolTipStr = f"Operation: {self.pathObj.Label}\n"
-            if self.pathObj.Label != self.pathObj.Name:
-                toolTipStr = f"Operation: {self.pathObj.Label} ({self.pathObj.Name})\n"
-            toolTipStr += f"\nNumber commands: {self.pathObj.Path.Size}\n"
-            toolTipStr += f"Path length: {self.getWithUnits(self.pathObj.Path.Length)}\n"
-            toolTipStr += f"Cycle time: {getattr(self.pathObj, 'CycleTime', 'N/A')}\n"
-            if self.tc:
-                toolTipStr += f"\nTool number: {self.tc.ToolNumber}\n"
-                tcStr = self.tc.Label
-                if self.tc.Label != self.tc.Name:
-                    tcStr = f"{self.tc.Label} ({self.tc.Name})"
-                toolTipStr += f"Tool controller: {tcStr}\n"
-                toolStr = self.tool.Label
-                if self.tool.Label != self.tool.Name:
-                    toolStr = f"{self.tool.Label} ({self.tool.Name})"
-                toolTipStr += f"Tool: {toolStr}\n"
-                diaStr = "N/A"
-                if d := getattr(self.tool, "Diameter", None):
-                    diaStr = self.getWithUnits(d)
-                toolTipStr += f"Tool diameter: {diaStr}\n"
-            else:
-                toolTipStr += "\nTool controller: N/A\n"
+            # Reuse cached path object tooltip data (avoids O(N) Path.Length on every keypress)
+            toolTipStr = self._baseToolTip
             if sp != ep:
                 toolTipStr += f"\nSelected {len(selCommands)} lines: "
                 toolTipStr += f"{startrow + 1} - {endrow + 1}\n"
@@ -292,8 +321,12 @@ class GCodeEditorDialog(QtGui.QDialog):
         the plane's angle."""
         if self.tool is not None and self.tool.Visibility:
             line_number = self.editor.textCursor().blockNumber()
-            # getPosition() returns an (x, y, z) tuple
-            position = FreeCAD.Vector(*self.getPosition(self.commands[line_number::-1]))
+            if self._placedPositions:
+                pos_idx = min(max(0, line_number), len(self._placedPositions) - 1)
+                pos_xyz = self._placedPositions[pos_idx]
+            else:
+                pos_xyz = (0, 0, 0)
+            position = FreeCAD.Vector(*pos_xyz)
             self.tool.Placement = FreeCAD.Placement(position, self.pathObj.Placement.Rotation)
 
     def toolVisibility(self):
@@ -369,21 +402,26 @@ class GCodeEditorDialog(QtGui.QDialog):
             self.editor.verticalScrollBar().setValue(scrolBarValue)
             return
 
-        text = ""
+        imperial_keys = frozenset("FXYZIJK")
+        is_imperial = self.units == "imperial"
+        decFeed = self.decFeed
+        decAxis = self.decAxis
+        lines = []
         for cmd in self.listedCommands:
-            text += cmd.Name
+            parts = [cmd.Name]
             for key, value in cmd.Parameters.items():
-                if self.units == "imperial" and key in list("FXYZIJK"):
+                if is_imperial and key in imperial_keys:
                     value /= 25.4
                 if key in ("F", "S"):
-                    text += f" {key}{round(value * 60, self.decFeed):.{self.decFeed}f}"
+                    parts.append(f"{key}{round(value * 60, decFeed):.{decFeed}f}")
                 else:
-                    valueR = round(value, self.decAxis)
+                    valueR = round(value, decAxis)
                     if valueR == 0:
                         valueR = 0.0  # exclude -0.0
-                    text += f" {key}{valueR:.{self.decAxis}f}"
-            text += "\n"
+                    parts.append(f"{key}{valueR:.{decAxis}f}")
+            lines.append(" ".join(parts))
 
+        text = "\n".join(lines) + ("\n" if lines else "")
         self.editor.setPlainText(text)
         self.editor.verticalScrollBar().setValue(scrolBarValue)
 

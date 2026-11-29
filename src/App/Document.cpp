@@ -43,6 +43,8 @@
 
 #include <boost/regex.hpp>
 #include <random>
+#include <functional>
+#include <queue>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -3201,11 +3203,16 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
 std::vector<DocumentObject*>
 DocumentP::topologicalSort(const std::vector<DocumentObject*>& objects) const
 {
-    // topological sort algorithm described here:
-    // https://de.wikipedia.org/wiki/Topologische_Sortierung#Algorithmus_f.C3.BCr_das_Topologische_Sortieren
+    // Kahn's topological sort using a min-heap ordered by DocumentObject* pointer
+    // to preserve the exact deterministic order of the previous std::map + find_if scan
+    // while reducing complexity from O(V^2) to O((V + E) log V).
     std::vector<DocumentObject*> ret;
     ret.reserve(objects.size());
-    std::map<DocumentObject*, int> countMap;
+    std::unordered_map<DocumentObject*, int> countMap;
+    countMap.reserve(objects.size() * 2);
+
+    std::priority_queue<DocumentObject*, std::vector<DocumentObject*>, std::greater<DocumentObject*>>
+        zeroQueue;
 
     for (auto objectIt : objects) {
         // We now support externally linked objects
@@ -3218,41 +3225,43 @@ DocumentP::topologicalSort(const std::vector<DocumentObject*>& objects) const
         std::sort(in.begin(), in.end());
         in.erase(std::unique(in.begin(), in.end()), in.end());
 
-        countMap[objectIt] = in.size();
+        const int deg = static_cast<int>(in.size());
+        auto [it, inserted] = countMap.emplace(objectIt, deg);
+        if (!inserted) {
+            it->second = deg;
+        }
     }
 
-    auto rootObjeIt = std::find_if(countMap.begin(),
-                                   countMap.end(),
-                                   [](std::pair<DocumentObject*, int> count) -> bool {
-                                       return count.second == 0;
-                                   });
+    for (const auto& [obj, deg] : countMap) {
+        if (deg == 0) {
+            zeroQueue.push(obj);
+        }
+    }
 
-    if (rootObjeIt == countMap.end()) {
+    if (zeroQueue.empty()) {
         std::cerr << "Document::topologicalSort: cyclic dependency detected (no root object)" << '\n';
         return ret;
     }
 
-    while (rootObjeIt != countMap.end()) {
-        rootObjeIt->second = rootObjeIt->second - 1;
+    while (!zeroQueue.empty()) {
+        DocumentObject* current = zeroQueue.top();
+        zeroQueue.pop();
+        countMap[current] = -1;
 
         // we need outlist with unique entries
-        auto out = rootObjeIt->first->getOutList();
+        auto out = current->getOutList();
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
 
         for (auto outListIt : out) {
             auto outListMapIt = countMap.find(outListIt);
             if (outListMapIt != countMap.end()) {
-                outListMapIt->second = outListMapIt->second - 1;
+                if (--outListMapIt->second == 0) {
+                    zeroQueue.push(outListIt);
+                }
             }
         }
-        ret.push_back(rootObjeIt->first);
-
-        rootObjeIt = find_if(countMap.begin(),
-                             countMap.end(),
-                             [](std::pair<DocumentObject*, int> count) -> bool {
-                                 return count.second == 0;
-                             });
+        ret.push_back(current);
     }
 
     return ret;

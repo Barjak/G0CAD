@@ -805,15 +805,45 @@ SoDetail* SoBrepFaceSet::createTriangleDetail(
     SoDetail* detail = inherited::createTriangleDetail(action, v1, v2, v3, pp);
     const int32_t* indices = this->partIndex.getValues(0);
     const int num = this->partIndex.getNum();
-    if (indices) {
+    if (indices && num > 0) {
         auto* face_detail = static_cast<SoFaceDetail*>(detail);
         const int index = face_detail->getFaceIndex();
-        int count = 0;
-        for (int i = 0; i < num; i++) {
-            count += indices[i];
-            if (index < count) {
-                face_detail->setPartIndex(i);
-                break;
+        const SbUniqueId curId = this->getNodeId();
+        if (this->partPrefixNodeId != curId
+            || this->partPrefixSums.size() != static_cast<size_t>(num)) {
+            this->partPrefixSums.resize(static_cast<size_t>(num));
+            int32_t count = 0;
+            bool monotonic = true;
+            for (int i = 0; i < num; i++) {
+                if (indices[i] < 0) {
+                    monotonic = false;
+                }
+                count += indices[i];
+                this->partPrefixSums[static_cast<size_t>(i)] = count;
+            }
+            this->partPrefixMonotonic = monotonic;
+            this->partPrefixNodeId = curId;
+        }
+        if (this->partPrefixMonotonic) {
+            auto it = std::upper_bound(
+                this->partPrefixSums.begin(),
+                this->partPrefixSums.end(),
+                static_cast<int32_t>(index)
+            );
+            if (it != this->partPrefixSums.end()) {
+                face_detail->setPartIndex(
+                    static_cast<int>(it - this->partPrefixSums.begin())
+                );
+            }
+        }
+        else {
+            int count = 0;
+            for (int i = 0; i < num; i++) {
+                count += indices[i];
+                if (index < count) {
+                    face_detail->setPartIndex(i);
+                    break;
+                }
             }
         }
     }

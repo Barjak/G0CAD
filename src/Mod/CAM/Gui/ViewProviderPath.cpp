@@ -842,8 +842,13 @@ void ViewProviderPath::updateVisual(bool rebuild)
             pcLineCoords->point.finishEditing();
 
             pcMarkerCoords->point.setNum(markers.size());
-            for (unsigned int i = 0; i < markers.size(); i++) {
-                pcMarkerCoords->point.set1Value(i, markers[i].x, markers[i].y, markers[i].z);
+            if (!markers.empty()) {
+                SbVec3f* mverts = pcMarkerCoords->point.startEditing();
+                int mi = 0;
+                for (const auto& pt : markers) {
+                    mverts[mi++].setValue(pt.x, pt.y, pt.z);
+                }
+                pcMarkerCoords->point.finishEditing();
             }
 
             bboxCached = false;
