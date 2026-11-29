@@ -1242,6 +1242,24 @@ class ObjectSurface(PathOp.ObjectOp):
 
         if offsetPoints or obj.CutPattern == "Offset":
             PNTSET = PathSurfaceSupport.pathGeomToOffsetPointSet(obj, pathGeom)
+            # Batch all offset segments across all stepovers into a single OCL drop-cutter run
+            path = ocl.Path()
+            has_spans = False
+            for D in PNTSET:
+                for I in D:
+                    if I != "BRK":
+                        A, B = I
+                        path.append(ocl.Line(ocl.Point(A[0], A[1], 0), ocl.Point(B[0], B[1], 0)))
+                        has_spans = True
+            if has_spans:
+                pdc.setPath(path)
+                pdc.run()
+                CLP = pdc.getCLPointsArray()
+                offsets = pdc.getSpanOffsets().tolist()
+            else:
+                CLP = None
+                offsets = []
+            span = 0
             for D in PNTSET:
                 stpOvr = []
                 ofst = []
@@ -1251,9 +1269,9 @@ class ObjectSurface(PathOp.ObjectOp):
                         stpOvr.append(I)
                         ofst = []
                     else:
-                        # D format is ((p1, p2), (p3, p4))
-                        A, B = I
-                        ofst.extend(self._planarDropCutScan(pdc, A, B))
+                        seg_pts = CLP[offsets[span] : offsets[span + 1]].tolist()
+                        ofst.extend(FreeCAD.Vector(x, y, z) for x, y, z in seg_pts)
+                        span += 1
                 if len(ofst) > 0:
                     stpOvr.append(ofst)
                 SCANS.extend(stpOvr)
@@ -1299,30 +1317,45 @@ class ObjectSurface(PathOp.ObjectOp):
             # PNTSET = PathSurfaceSupport.pathGeomToCircularPointSet(obj, pathGeom, self.CutClimb, self.toolDiam, self.closedGap, self.gaps, self.tmpCOM)
             PNTSET = PathSurfaceSupport.pathGeomToCircularPointSet(self, obj, pathGeom)
 
-            for so in range(0, len(PNTSET)):
+            # Batch all circular arcs across all stepovers into a single OCL drop-cutter run
+            path = ocl.Path()
+            has_arcs = False
+            for aTyp, dirFlg, ARCS in PNTSET:
+                cMode = dirFlg == 1
+                for Arc in ARCS:
+                    if Arc != "BRK":
+                        sp, ep, cp = Arc
+                        path.append(
+                            ocl.Arc(
+                                ocl.Point(sp[0], sp[1], 0),
+                                ocl.Point(ep[0], ep[1], 0),
+                                ocl.Point(cp[0], cp[1], 0),
+                                cMode,
+                            )
+                        )
+                        has_arcs = True
+            if has_arcs:
+                pdc.setPath(path)
+                pdc.run()
+                CLP = pdc.getCLPointsArray()
+                offsets = pdc.getSpanOffsets().tolist()
+            else:
+                CLP = None
+                offsets = []
+            span = 0
+            for aTyp, dirFlg, ARCS in PNTSET:
                 stpOvr = []
-                erFlg = False
-                aTyp, dirFlg, ARCS = PNTSET[so]
-
-                if dirFlg == 1:  # 1
-                    cMode = True
-                else:
-                    cMode = False
-
-                for a in range(0, len(ARCS)):
-                    Arc = ARCS[a]
+                for Arc in ARCS:
                     if Arc == "BRK":
                         stpOvr.append("BRK")
                     else:
-                        scan = self._planarCircularDropCutScan(pdc, Arc, cMode)
-                        if scan is False:
-                            erFlg = True
-                        else:
-                            if aTyp == "L":
-                                scan.append(FreeCAD.Vector(scan[0].x, scan[0].y, scan[0].z))
-                            stpOvr.append(scan)
-                if erFlg is False:
-                    SCANS.append(stpOvr)
+                        seg_pts = CLP[offsets[span] : offsets[span + 1]].tolist()
+                        scan = [FreeCAD.Vector(x, y, z) for x, y, z in seg_pts]
+                        span += 1
+                        if aTyp == "L" and scan:
+                            scan.append(FreeCAD.Vector(scan[0].x, scan[0].y, scan[0].z))
+                        stpOvr.append(scan)
+                SCANS.append(stpOvr)
         # Eif
 
         return SCANS
@@ -1698,27 +1731,17 @@ class ObjectSurface(PathOp.ObjectOp):
             # Efor
 
         if optLinTrans is True:
-            # Remove leading and trailing Hold Points
-            popList = []
-            for i in range(0, len(PTS)):  # identify leading string
-                if PTS[i].z == safe:
-                    popList.append(i)
-                else:
-                    break
-            popList.sort(reverse=True)
-            for p in popList:  # Remove hold points
-                PTS.pop(p)
-                ALL.pop(p)
-            popList = []
-            for i in range(len(PTS) - 1, -1, -1):  # identify trailing string
-                if PTS[i].z == safe:
-                    popList.append(i)
-                else:
-                    break
-            popList.sort(reverse=True)
-            for p in popList:  # Remove hold points
-                PTS.pop(p)
-                ALL.pop(p)
+            # Remove leading and trailing Hold Points in O(N) instead of O(N^2) pop(p)
+            n_pts = len(PTS)
+            lead = 0
+            while lead < n_pts and PTS[lead].z == safe:
+                lead += 1
+            tail = n_pts
+            while tail > lead and PTS[tail - 1].z == safe:
+                tail -= 1
+            if lead > 0 or tail < n_pts:
+                PTS = PTS[lead:tail]
+                ALL = ALL[lead:tail]
 
         # Determine max Z height for remaining points on line
         lMax = obj.FinalDepth.Value
