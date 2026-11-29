@@ -84,9 +84,9 @@ std::pair<std::vector<std::array<double, 3>>, std::vector<std::array<int, 3>>> s
 {
     TopoDS_Shape topo_shape = extractTopoDS(shape);
 
-    // 1️⃣ Tessellation
+    // 1️⃣ Tessellation (enable OCCT built-in parallel face meshing)
     auto tess_start = std::chrono::high_resolution_clock::now();
-    BRepMesh_IncrementalMesh(topo_shape, linear_deflection, false, angular_deflection);
+    BRepMesh_IncrementalMesh(topo_shape, linear_deflection, false, angular_deflection, true);
     auto tess_end = std::chrono::high_resolution_clock::now();
 
     if (!timer_callback.is_none()) {
@@ -322,73 +322,115 @@ struct PolyBounds
     double xmin, xmax, ymin, ymax;
 };
 
-// Extremely fast PIP using Bounding Box Pre-check
-bool isInsideFast(
-    double x,
-    double y,
-    const std::vector<std::vector<std::array<double, 2>>>& polygons,
-    const std::vector<PolyBounds>& bounds
-)
+// Y-slab spatial index over polygon edges for O(K_y) ray-cast point-in-polygon queries
+// instead of O(E) full-polygon edge scans per sample.
+class PolyEdgeIndex
 {
-    if (polygons.empty()) {
-        return true;
-    }
-    bool inside = false;
-    for (size_t p = 0; p < polygons.size(); ++p) {
-        if (x < bounds[p].xmin || x > bounds[p].xmax || y < bounds[p].ymin || y > bounds[p].ymax) {
-            continue;  // Skip ray-cast if completely outside this polygon's bounds
+public:
+    struct SlabEdge
+    {
+        double x0, y0, x1, y1;
+        double invDy;
+        double xMax;
+    };
+
+    explicit PolyEdgeIndex(const std::vector<std::vector<std::array<double, 2>>>& polygons)
+    {
+        if (polygons.empty()) {
+            isEmpty = true;
+            return;
+        }
+        globXMin = std::numeric_limits<double>::max();
+        globXMax = std::numeric_limits<double>::lowest();
+        globYMin = std::numeric_limits<double>::max();
+        globYMax = std::numeric_limits<double>::lowest();
+
+        std::vector<SlabEdge> allEdges;
+        for (const auto& poly : polygons) {
+            const size_t m = poly.size();
+            if (m < 3) {
+                continue;
+            }
+            for (const auto& pt : poly) {
+                globXMin = std::min(globXMin, pt[0]);
+                globXMax = std::max(globXMax, pt[0]);
+                globYMin = std::min(globYMin, pt[1]);
+                globYMax = std::max(globYMax, pt[1]);
+            }
+            for (size_t i = 0, j = m - 1; i < m; j = i++) {
+                const double y0 = poly[i][1];
+                const double y1 = poly[j][1];
+                if (y0 == y1) {
+                    continue;  // Horizontal edges never cross horizontal ray
+                }
+                const double x0 = poly[i][0];
+                const double x1 = poly[j][0];
+                allEdges.push_back(SlabEdge {x0, y0, x1, y1, 1.0 / (y1 - y0), std::max(x0, x1)});
+            }
         }
 
-        const auto& poly = polygons[p];
-        if (poly.size() < 3) {
-            continue;
+        if (allEdges.empty() || globYMax <= globYMin) {
+            hasGeometry = false;
+            return;
         }
-        for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
-            if (((poly[i][1] > y) != (poly[j][1] > y))
-                && (x < (poly[j][0] - poly[i][0]) * (y - poly[i][1]) / (poly[j][1] - poly[i][1])
-                        + poly[i][0])) {
+
+        hasGeometry = true;
+        numBins = static_cast<int>(
+            std::max<size_t>(16, std::min<size_t>(256, allEdges.size() / 4 + 16))
+        );
+        invBinH = static_cast<double>(numBins) / (globYMax - globYMin);
+        bins.resize(static_cast<size_t>(numBins));
+
+        for (const SlabEdge& e : allEdges) {
+            const double eyMin = std::min(e.y0, e.y1);
+            const double eyMax = std::max(e.y0, e.y1);
+            int b0 = static_cast<int>(std::floor((eyMin - globYMin) * invBinH));
+            int b1 = static_cast<int>(std::floor((eyMax - globYMin) * invBinH));
+            b0 = std::max(0, std::min(numBins - 1, b0));
+            b1 = std::max(0, std::min(numBins - 1, b1));
+            for (int b = b0; b <= b1; ++b) {
+                bins[static_cast<size_t>(b)].push_back(e);
+            }
+        }
+    }
+
+    bool isInside(double x, double y) const
+    {
+        if (isEmpty) {
+            return true;
+        }
+        if (!hasGeometry || x < globXMin || x > globXMax || y < globYMin || y > globYMax) {
+            return false;
+        }
+        int b = static_cast<int>(std::floor((y - globYMin) * invBinH));
+        b = std::max(0, std::min(numBins - 1, b));
+        bool inside = false;
+        for (const SlabEdge& e : bins[static_cast<size_t>(b)]) {
+            if (e.xMax <= x) {
+                continue;
+            }
+            if (((e.y0 > y) != (e.y1 > y))
+                && (x < (e.x1 - e.x0) * (y - e.y0) * e.invDy + e.x0)) {
                 inside = !inside;
             }
         }
+        return inside;
     }
-    return inside;
-}
 
-// Helper to pre-calculate bounding boxes for polygons
-std::vector<PolyBounds> calculate_bounds(const std::vector<std::vector<std::array<double, 2>>>& polygons)
-{
-    std::vector<PolyBounds> bounds(polygons.size());
-    for (size_t p = 0; p < polygons.size(); ++p) {
-        double min_x = std::numeric_limits<double>::max();
-        double max_x = std::numeric_limits<double>::lowest();
-        double min_y = std::numeric_limits<double>::max();
-        double max_y = std::numeric_limits<double>::lowest();
+private:
+    bool isEmpty {false};
+    bool hasGeometry {false};
+    double globXMin {0.0}, globXMax {0.0}, globYMin {0.0}, globYMax {0.0};
+    int numBins {1};
+    double invBinH {1.0};
+    std::vector<std::vector<SlabEdge>> bins;
+};
 
-        for (const auto& pt : polygons[p]) {
-            if (pt[0] < min_x) {
-                min_x = pt[0];
-            }
-            if (pt[0] > max_x) {
-                max_x = pt[0];
-            }
-            if (pt[1] < min_y) {
-                min_y = pt[1];
-            }
-            if (pt[1] > max_y) {
-                max_y = pt[1];
-            }
-        }
-        bounds[p] = {min_x, max_x, min_y, max_y};
-    }
-    return bounds;
-}
-
-// Binary Search (Bisection) to find the exact boundary edge with 0.001mm tolerance!
+// Binary Search (Bisection) to find the exact boundary edge with 0.005mm tolerance
 std::array<double, 3> find_exact_edge(
     std::array<double, 3> p_in,
     std::array<double, 3> p_out,
-    const std::vector<std::vector<std::array<double, 2>>>& polygons,
-    const std::vector<PolyBounds>& bounds
+    const PolyEdgeIndex& polyIndex
 )
 {
     std::array<double, 3> p_mid;
@@ -398,7 +440,7 @@ std::array<double, 3> find_exact_edge(
     while (max_iters-- > 0 && std::hypot(p_out[0] - p_in[0], p_out[1] - p_in[1]) > 0.005) {
         p_mid = {(p_in[0] + p_out[0]) / 2.0, (p_in[1] + p_out[1]) / 2.0, 0.0};
 
-        if (isInsideFast(p_mid[0], p_mid[1], polygons, bounds)) {
+        if (polyIndex.isInside(p_mid[0], p_mid[1])) {
             p_in = p_mid;  // Midpoint is inside, move the inner bound outwards
         }
         else {
@@ -411,8 +453,7 @@ std::array<double, 3> find_exact_edge(
 // Applies the Bisection clipping to any generated polyline
 std::vector<std::vector<std::array<double, 3>>> clip_polyline_bisection(
     const std::vector<std::array<double, 3>>& polyline,
-    const std::vector<std::vector<std::array<double, 2>>>& polygons,
-    const std::vector<PolyBounds>& bounds
+    const PolyEdgeIndex& polyIndex
 )
 {
     std::vector<std::vector<std::array<double, 3>>> results;
@@ -422,20 +463,20 @@ std::vector<std::vector<std::array<double, 3>>> clip_polyline_bisection(
         return results;
     }
 
-    bool prev_inside = isInsideFast(polyline[0][0], polyline[0][1], polygons, bounds);
+    bool prev_inside = polyIndex.isInside(polyline[0][0], polyline[0][1]);
     if (prev_inside) {
         current_segment.push_back(polyline[0]);
     }
 
     for (size_t i = 1; i < polyline.size(); ++i) {
-        bool curr_inside = isInsideFast(polyline[i][0], polyline[i][1], polygons, bounds);
+        bool curr_inside = polyIndex.isInside(polyline[i][0], polyline[i][1]);
 
         if (curr_inside != prev_inside) {
             // Crossed boundary! Execute Binary Search.
             std::array<double, 3> p_in = prev_inside ? polyline[i - 1] : polyline[i];
             std::array<double, 3> p_out = prev_inside ? polyline[i] : polyline[i - 1];
 
-            std::array<double, 3> edge_pt = find_exact_edge(p_in, p_out, polygons, bounds);
+            std::array<double, 3> edge_pt = find_exact_edge(p_in, p_out, polyIndex);
 
             if (prev_inside) {
                 // Leaving the boundary
@@ -494,7 +535,7 @@ std::vector<std::vector<std::array<double, 3>>> generate_linear_pattern_cpp(
     require_positive_stepover(stepover);
 
     std::vector<std::vector<std::array<double, 3>>> final_endpoints;
-    std::vector<PolyBounds> bounds = calculate_bounds(polygons);
+    PolyEdgeIndex polyIndex(polygons);
 
     double angle_rad = angle_deg * M_PI / 180.0;
     double cos_a = std::cos(angle_rad);
@@ -522,19 +563,19 @@ std::vector<std::vector<std::array<double, 3>>> generate_linear_pattern_cpp(
 
         // Find precise entry and exit points
         std::vector<std::vector<std::array<double, 3>>> segments;
-        bool prev_inside = isInsideFast(raw_line[0][0], raw_line[0][1], polygons, bounds);
+        bool prev_inside = polyIndex.isInside(raw_line[0][0], raw_line[0][1]);
         for (size_t k = 1; k < raw_line.size(); ++k) {
-            bool curr_inside = isInsideFast(raw_line[k][0], raw_line[k][1], polygons, bounds);
+            bool curr_inside = polyIndex.isInside(raw_line[k][0], raw_line[k][1]);
             if (curr_inside != prev_inside) {
                 if (!prev_inside) {  // Entering
                     segments.push_back(
-                        {find_exact_edge(raw_line[k], raw_line[k - 1], polygons, bounds)}
+                        {find_exact_edge(raw_line[k], raw_line[k - 1], polyIndex)}
                     );
                 }
                 else {  // Exiting
                     if (!segments.empty() && segments.back().size() == 1) {
                         segments.back().push_back(
-                            find_exact_edge(raw_line[k - 1], raw_line[k], polygons, bounds)
+                            find_exact_edge(raw_line[k - 1], raw_line[k], polyIndex)
                         );
                     }
                 }
@@ -582,7 +623,7 @@ std::vector<std::vector<std::array<double, 3>>> generate_circular_pattern_cpp(
     require_positive_stepover(stepover);
 
     std::vector<std::vector<std::array<double, 3>>> scan_lines;
-    std::vector<PolyBounds> bounds = calculate_bounds(polygons);
+    PolyEdgeIndex polyIndex(polygons);
 
     double d1 = std::hypot(xmin - cx, ymin - cy);
     double d2 = std::hypot(xmin - cx, ymax - cy);
@@ -614,7 +655,7 @@ std::vector<std::vector<std::array<double, 3>>> generate_circular_pattern_cpp(
             raw_ring.push_back({cx + r * std::cos(a), cy + r * std::sin(a), 0.0});
         }
 
-        auto clipped_segments = clip_polyline_bisection(raw_ring, polygons, bounds);
+        auto clipped_segments = clip_polyline_bisection(raw_ring, polyIndex);
         for (auto& seg : clipped_segments) {
             scan_lines.push_back(seg);
         }
@@ -639,7 +680,7 @@ std::vector<std::vector<std::array<double, 3>>> generate_spiral_pattern_cpp(
     require_positive_stepover(stepover);
 
     std::vector<std::vector<std::array<double, 3>>> scan_lines;
-    std::vector<PolyBounds> bounds = calculate_bounds(polygons);
+    PolyEdgeIndex polyIndex(polygons);
 
     double d1 = std::hypot(xmin - cx, ymin - cy);
     double d2 = std::hypot(xmin - cx, ymax - cy);
@@ -674,7 +715,7 @@ std::vector<std::vector<std::array<double, 3>>> generate_spiral_pattern_cpp(
         std::reverse(raw_points.begin(), raw_points.end());
     }
 
-    scan_lines = clip_polyline_bisection(raw_points, polygons, bounds);
+    scan_lines = clip_polyline_bisection(raw_points, polyIndex);
     return scan_lines;
 }
 
