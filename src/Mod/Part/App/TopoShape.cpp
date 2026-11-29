@@ -27,8 +27,10 @@
 #include <TopoDS_Shape.hxx>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <sstream>
+#include <unordered_map>
 #include <boost/regex.hpp>
 
 #include <APIHeaderSection_MakeHeader.hxx>
@@ -4097,47 +4099,211 @@ TopoShape& TopoShape::makeWires(const TopoShape& shape, const char* op, bool fix
 
     (void)op;
     (void)fix;
-    std::vector<TopoShape> edges;
-    std::list<TopoShape> edge_list;
+    std::vector<TopoDS_Edge> edgeList;
     std::vector<TopoShape> wires;
 
     TopTools_IndexedMapOfShape anIndices;
     TopExp::MapShapes(shape.getShape(), TopAbs_EDGE, anIndices);
+    const size_t numEdges = static_cast<size_t>(anIndices.Extent());
+    edgeList.reserve(numEdges);
     for (int i = 1; i <= anIndices.Extent(); ++i) {
-        edge_list.emplace_back(anIndices.FindKey(i));
+        edgeList.push_back(TopoDS::Edge(anIndices.FindKey(i)));
+    }
+    wires.reserve(numEdges);
+
+    struct CellKey3D
+    {
+        int64_t x, y, z;
+        bool operator==(const CellKey3D& o) const = default;
+    };
+    struct CellKey3DHash
+    {
+        size_t operator()(const CellKey3D& k) const noexcept
+        {
+            uint64_t h1 = static_cast<uint64_t>(k.x) * 0x9e3779b97f4a7c15ULL;
+            uint64_t h2 = static_cast<uint64_t>(k.y) * 0xbf58476d1ce4e5b9ULL;
+            uint64_t h3 = static_cast<uint64_t>(k.z) * 0x94d049bb133111ebULL;
+            h1 ^= h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+            return static_cast<size_t>(h1 ^ (h3 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
+        }
+    };
+
+    struct EdgeInfo
+    {
+        TopoDS_Vertex v0;
+        TopoDS_Vertex v1;
+        gp_Pnt p0;
+        gp_Pnt p1;
+        bool hasVerts = false;
+    };
+
+    const double cellSize = std::max(tol, 1e-4);
+    const double invCell = 1.0 / cellSize;
+    auto toCell = [invCell](const gp_Pnt& p) -> CellKey3D {
+        return CellKey3D {
+            static_cast<int64_t>(std::floor(p.X() * invCell)),
+            static_cast<int64_t>(std::floor(p.Y() * invCell)),
+            static_cast<int64_t>(std::floor(p.Z() * invCell))
+        };
+    };
+
+    std::vector<EdgeInfo> info(numEdges);
+    std::unordered_map<const TopoDS_TShape*, std::vector<size_t>> vtxMap;
+    std::unordered_map<CellKey3D, std::vector<size_t>, CellKey3DHash> grid;
+    std::vector<size_t> fallbackEdges;
+    vtxMap.reserve(numEdges * 2);
+    grid.reserve(numEdges * 2);
+
+    for (size_t i = 0; i < numEdges; ++i) {
+        TopoDS_Vertex v0, v1;
+        TopExp::Vertices(edgeList[i], v0, v1);
+        if (v0.IsNull() || v1.IsNull()) {
+            fallbackEdges.push_back(i);
+            continue;
+        }
+        info[i].v0 = v0;
+        info[i].v1 = v1;
+        info[i].p0 = BRep_Tool::Pnt(v0);
+        info[i].p1 = BRep_Tool::Pnt(v1);
+        info[i].hasVerts = true;
+
+        vtxMap[v0.TShape().get()].push_back(i);
+        if (v1.TShape().get() != v0.TShape().get()) {
+            vtxMap[v1.TShape().get()].push_back(i);
+        }
+
+        const double maxVTol = std::max(BRep_Tool::Tolerance(v0), BRep_Tool::Tolerance(v1));
+        if (maxVTol > cellSize * 0.5) {
+            info[i].hasVerts = false;
+            fallbackEdges.push_back(i);
+        }
+        else {
+            const CellKey3D c0 = toCell(info[i].p0);
+            const CellKey3D c1 = toCell(info[i].p1);
+            grid[c0].push_back(i);
+            if (!(c1 == c0)) {
+                grid[c1].push_back(i);
+            }
+        }
     }
 
-    edges.reserve(edge_list.size());
-    wires.reserve(edge_list.size());
+    std::vector<uint8_t> used(numEdges, 0);
+    std::vector<uint32_t> candStamp(numEdges, 0);
+    uint32_t curStamp = 0;
+    std::vector<size_t> cands;
 
-    // sort them together to wires
-    while (!edge_list.empty()) {
+    auto gatherCandidates = [&](const TopoDS_Vertex& v, const gp_Pnt& p) {
+        if (!v.IsNull()) {
+            auto vit = vtxMap.find(v.TShape().get());
+            if (vit != vtxMap.end()) {
+                for (size_t idx : vit->second) {
+                    if (!used[idx] && candStamp[idx] != curStamp) {
+                        candStamp[idx] = curStamp;
+                        cands.push_back(idx);
+                    }
+                }
+            }
+        }
+        const CellKey3D base = toCell(p);
+        for (int64_t dx = -1; dx <= 1; ++dx) {
+            for (int64_t dy = -1; dy <= 1; ++dy) {
+                for (int64_t dz = -1; dz <= 1; ++dz) {
+                    auto git = grid.find(CellKey3D {base.x + dx, base.y + dy, base.z + dz});
+                    if (git == grid.end()) {
+                        continue;
+                    }
+                    for (size_t idx : git->second) {
+                        if (!used[idx] && candStamp[idx] != curStamp) {
+                            candStamp[idx] = curStamp;
+                            cands.push_back(idx);
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t idx : fallbackEdges) {
+            if (!used[idx] && candStamp[idx] != curStamp) {
+                candStamp[idx] = curStamp;
+                cands.push_back(idx);
+            }
+        }
+    };
+
+    // Stitch edges into wires in O(E) average time via endpoint spatial hash
+    for (size_t seed = 0; seed < numEdges; ++seed) {
+        if (used[seed]) {
+            continue;
+        }
+        used[seed] = 1;
         BRepBuilderAPI_MakeWire mkWire;
-        // add and erase first edge
-        edges.push_back(edge_list.front());
-        edge_list.pop_front();
-        mkWire.Add(TopoDS::Edge(edges.back().getShape()));
-        edges.back().setShape(mkWire.Edge());
+        mkWire.Add(edgeList[seed]);
 
-        TopoDS_Wire new_wire = mkWire.Wire();  // current new wire
+        TopoDS_Vertex endV[2] = {info[seed].v0, info[seed].v1};
+        gp_Pnt endP[2] = {info[seed].p0, info[seed].p1};
+        bool wireHasVerts = info[seed].hasVerts;
 
-        // try to connect each edge to the wire, the wire is complete if no more edges are connectible
-        bool found = false;
-        do {
+        bool found = true;
+        while (found) {
             found = false;
-            for (auto it = edge_list.begin(); it != edge_list.end(); ++it) {
-                mkWire.Add(TopoDS::Edge(it->getShape()));
+            cands.clear();
+            ++curStamp;
+            if (wireHasVerts) {
+                gatherCandidates(endV[0], endP[0]);
+                gatherCandidates(endV[1], endP[1]);
+                std::sort(cands.begin(), cands.end());
+            }
+            else {
+                for (size_t idx = seed + 1; idx < numEdges; ++idx) {
+                    if (!used[idx]) {
+                        cands.push_back(idx);
+                    }
+                }
+            }
+
+            for (size_t idx : cands) {
+                mkWire.Add(edgeList[idx]);
                 if (mkWire.Error() != BRepBuilderAPI_DisconnectedWire) {
-                    // edge added ==> remove it from list
+                    used[idx] = 1;
                     found = true;
-                    edges.push_back(*it);
-                    edges.back().setShape(mkWire.Edge());
-                    edge_list.erase(it);
-                    new_wire = mkWire.Wire();
+                    if (wireHasVerts && info[idx].hasVerts) {
+                        auto matchCost = [](const TopoDS_Vertex& va, const gp_Pnt& pa,
+                                            const TopoDS_Vertex& vb, const gp_Pnt& pb) -> double {
+                            return va.IsSame(vb) ? -1.0 : pa.SquareDistance(pb);
+                        };
+                        const double d00 = matchCost(endV[0], endP[0], info[idx].v0, info[idx].p0);
+                        const double d01 = matchCost(endV[0], endP[0], info[idx].v1, info[idx].p1);
+                        const double d10 = matchCost(endV[1], endP[1], info[idx].v0, info[idx].p0);
+                        const double d11 = matchCost(endV[1], endP[1], info[idx].v1, info[idx].p1);
+                        if (std::min(d00, d01) <= std::min(d10, d11)) {
+                            if (d00 <= d01) {
+                                endV[0] = info[idx].v1;
+                                endP[0] = info[idx].p1;
+                            }
+                            else {
+                                endV[0] = info[idx].v0;
+                                endP[0] = info[idx].p0;
+                            }
+                        }
+                        else {
+                            if (d10 <= d11) {
+                                endV[1] = info[idx].v1;
+                                endP[1] = info[idx].p1;
+                            }
+                            else {
+                                endV[1] = info[idx].v0;
+                                endP[1] = info[idx].p0;
+                            }
+                        }
+                    }
+                    else {
+                        wireHasVerts = false;
+                    }
                     break;
                 }
             }
-        } while (found);
+        }
+
+        TopoDS_Wire new_wire = mkWire.Wire();
 
         // Fix any topological issues of the wire
         ShapeFix_Wire aFix;

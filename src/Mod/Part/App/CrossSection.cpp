@@ -23,6 +23,11 @@
  ***************************************************************************/
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <BRepAdaptor_Surface.hxx>
 #include <Mod/Part/App/FCBRepAlgoAPI_Common.h>
 #include <Mod/Part/App/FCBRepAlgoAPI_Cut.h>
@@ -41,6 +46,7 @@
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
 
 
@@ -79,38 +85,51 @@ std::list<TopoDS_Wire> CrossSection::slice(double d) const
 
 std::list<TopoDS_Wire> CrossSection::removeDuplicates(const std::list<TopoDS_Wire>& wires) const
 {
-    std::list<TopoDS_Wire> wires_reduce;
-    for (const auto& wire : wires) {
-        TopTools_IndexedMapOfShape mapOfEdges1;
-        TopExp::MapShapes(wire, TopAbs_EDGE, mapOfEdges1);
-
-        // The wires are independent shapes but their edges might be shared
-        auto it = std::find_if(
-            wires_reduce.begin(),
-            wires_reduce.end(),
-            [&mapOfEdges1](const TopoDS_Wire& w) {
-                // same TShape and same placement but different orientation
-                TopTools_IndexedMapOfShape mapOfEdges2;
-                TopExp::MapShapes(w, TopAbs_EDGE, mapOfEdges2);
-                int numEdges1 = mapOfEdges1.Extent();
-                int numEdges2 = mapOfEdges2.Extent();
-                if (numEdges1 != numEdges2) {
+    struct WireEdgeKey
+    {
+        std::vector<TopoDS_Shape> edges;
+        bool operator==(const WireEdgeKey& other) const
+        {
+            if (edges.size() != other.edges.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < edges.size(); ++i) {
+                if (!edges[i].IsSame(other.edges[i])) {
                     return false;
                 }
-
-                TopTools_IndexedMapOfShape::Iterator it1(mapOfEdges1);
-                TopTools_IndexedMapOfShape::Iterator it2(mapOfEdges2);
-                for (; it1.More() && it2.More(); it1.Next(), it2.Next()) {
-                    if (!it1.Value().IsSame(it2.Value())) {
-                        return false;
-                    }
-                }
-
-                return true;
             }
-        );
+            return true;
+        }
+    };
 
-        if (it == wires_reduce.end()) {
+    struct WireEdgeKeyHash
+    {
+        size_t operator()(const WireEdgeKey& key) const noexcept
+        {
+            size_t h = key.edges.size();
+            for (const TopoDS_Shape& e : key.edges) {
+                size_t eh = std::hash<const TopoDS_TShape*> {}(e.TShape().get());
+                h ^= eh + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+
+    std::unordered_set<WireEdgeKey, WireEdgeKeyHash> seen;
+    seen.reserve(wires.size());
+    std::list<TopoDS_Wire> wires_reduce;
+
+    for (const auto& wire : wires) {
+        TopTools_IndexedMapOfShape mapOfEdges;
+        TopExp::MapShapes(wire, TopAbs_EDGE, mapOfEdges);
+
+        WireEdgeKey key;
+        key.edges.reserve(static_cast<size_t>(mapOfEdges.Extent()));
+        for (int i = 1; i <= mapOfEdges.Extent(); ++i) {
+            key.edges.push_back(mapOfEdges.FindKey(i));
+        }
+
+        if (seen.insert(std::move(key)).second) {
             wires_reduce.push_back(wire);
         }
     }
@@ -159,35 +178,205 @@ void CrossSection::sliceSolid(double d, const TopoDS_Shape& shape, std::list<Top
 
 void CrossSection::connectEdges(const std::list<TopoDS_Edge>& edges, std::list<TopoDS_Wire>& wires) const
 {
-    // Hint: Use ShapeAnalysis_FreeBounds::ConnectEdgesToWires() as an alternative
-    std::list<TopoDS_Edge> edge_list = edges;
-    while (!edge_list.empty()) {
+    const size_t numEdges = edges.size();
+    if (numEdges == 0) {
+        return;
+    }
+
+    std::vector<TopoDS_Edge> edgeList(edges.begin(), edges.end());
+
+    struct CellKey3D
+    {
+        int64_t x, y, z;
+        bool operator==(const CellKey3D& o) const = default;
+    };
+    struct CellKey3DHash
+    {
+        size_t operator()(const CellKey3D& k) const noexcept
+        {
+            uint64_t h1 = static_cast<uint64_t>(k.x) * 0x9e3779b97f4a7c15ULL;
+            uint64_t h2 = static_cast<uint64_t>(k.y) * 0xbf58476d1ce4e5b9ULL;
+            uint64_t h3 = static_cast<uint64_t>(k.z) * 0x94d049bb133111ebULL;
+            h1 ^= h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+            return static_cast<size_t>(h1 ^ (h3 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
+        }
+    };
+
+    struct EdgeInfo
+    {
+        TopoDS_Vertex v0;
+        TopoDS_Vertex v1;
+        gp_Pnt p0;
+        gp_Pnt p1;
+        bool hasVerts = false;
+    };
+
+    constexpr double cellSize = 1e-4;
+    constexpr double invCell = 1.0 / cellSize;
+    auto toCell = [](const gp_Pnt& p) -> CellKey3D {
+        return CellKey3D {
+            static_cast<int64_t>(std::floor(p.X() * invCell)),
+            static_cast<int64_t>(std::floor(p.Y() * invCell)),
+            static_cast<int64_t>(std::floor(p.Z() * invCell))
+        };
+    };
+
+    std::vector<EdgeInfo> info(numEdges);
+    std::unordered_map<const TopoDS_TShape*, std::vector<size_t>> vtxMap;
+    std::unordered_map<CellKey3D, std::vector<size_t>, CellKey3DHash> grid;
+    std::vector<size_t> fallbackEdges;
+    vtxMap.reserve(numEdges * 2);
+    grid.reserve(numEdges * 2);
+
+    for (size_t i = 0; i < numEdges; ++i) {
+        TopoDS_Vertex v0, v1;
+        TopExp::Vertices(edgeList[i], v0, v1);
+        if (v0.IsNull() || v1.IsNull()) {
+            fallbackEdges.push_back(i);
+            continue;
+        }
+        info[i].v0 = v0;
+        info[i].v1 = v1;
+        info[i].p0 = BRep_Tool::Pnt(v0);
+        info[i].p1 = BRep_Tool::Pnt(v1);
+        info[i].hasVerts = true;
+
+        vtxMap[v0.TShape().get()].push_back(i);
+        if (v1.TShape().get() != v0.TShape().get()) {
+            vtxMap[v1.TShape().get()].push_back(i);
+        }
+
+        const double maxVTol = std::max(BRep_Tool::Tolerance(v0), BRep_Tool::Tolerance(v1));
+        if (maxVTol > cellSize * 0.5) {
+            fallbackEdges.push_back(i);
+        }
+        else {
+            const CellKey3D c0 = toCell(info[i].p0);
+            const CellKey3D c1 = toCell(info[i].p1);
+            grid[c0].push_back(i);
+            if (!(c1 == c0)) {
+                grid[c1].push_back(i);
+            }
+        }
+    }
+
+    std::vector<uint8_t> used(numEdges, 0);
+    std::vector<uint32_t> candStamp(numEdges, 0);
+    uint32_t curStamp = 0;
+    std::vector<size_t> cands;
+
+    auto gatherCandidates = [&](const TopoDS_Vertex& v, const gp_Pnt& p) {
+        if (!v.IsNull()) {
+            auto vit = vtxMap.find(v.TShape().get());
+            if (vit != vtxMap.end()) {
+                for (size_t idx : vit->second) {
+                    if (!used[idx] && candStamp[idx] != curStamp) {
+                        candStamp[idx] = curStamp;
+                        cands.push_back(idx);
+                    }
+                }
+            }
+        }
+        const CellKey3D base = toCell(p);
+        for (int64_t dx = -1; dx <= 1; ++dx) {
+            for (int64_t dy = -1; dy <= 1; ++dy) {
+                for (int64_t dz = -1; dz <= 1; ++dz) {
+                    auto git = grid.find(CellKey3D {base.x + dx, base.y + dy, base.z + dz});
+                    if (git == grid.end()) {
+                        continue;
+                    }
+                    for (size_t idx : git->second) {
+                        if (!used[idx] && candStamp[idx] != curStamp) {
+                            candStamp[idx] = curStamp;
+                            cands.push_back(idx);
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t idx : fallbackEdges) {
+            if (!used[idx] && candStamp[idx] != curStamp) {
+                candStamp[idx] = curStamp;
+                cands.push_back(idx);
+            }
+        }
+    };
+
+    for (size_t seed = 0; seed < numEdges; ++seed) {
+        if (used[seed]) {
+            continue;
+        }
+        used[seed] = 1;
         BRepBuilderAPI_MakeWire mkWire;
-        // add and erase first edge
-        mkWire.Add(edge_list.front());
-        edge_list.erase(edge_list.begin());
+        mkWire.Add(edgeList[seed]);
 
-        TopoDS_Wire new_wire = mkWire.Wire();  // current new wire
+        TopoDS_Vertex endV[2] = {info[seed].v0, info[seed].v1};
+        gp_Pnt endP[2] = {info[seed].p0, info[seed].p1};
+        bool wireHasVerts = info[seed].hasVerts;
 
-        // try to connect each edge to the wire, the wire is complete if no more edges are connectible
-        bool found = false;
-        do {
+        bool found = true;
+        while (found) {
             found = false;
-            for (std::list<TopoDS_Edge>::iterator pE = edge_list.begin(); pE != edge_list.end();
-                 ++pE) {
-                mkWire.Add(*pE);
+            cands.clear();
+            ++curStamp;
+            if (wireHasVerts) {
+                gatherCandidates(endV[0], endP[0]);
+                gatherCandidates(endV[1], endP[1]);
+                std::sort(cands.begin(), cands.end());
+            }
+            else {
+                for (size_t idx = seed + 1; idx < numEdges; ++idx) {
+                    if (!used[idx]) {
+                        cands.push_back(idx);
+                    }
+                }
+            }
+
+            for (size_t idx : cands) {
+                mkWire.Add(edgeList[idx]);
                 if (mkWire.Error() != BRepBuilderAPI_DisconnectedWire) {
-                    // edge added ==> remove it from list
+                    used[idx] = 1;
                     found = true;
-                    edge_list.erase(pE);
-                    new_wire = mkWire.Wire();
+                    if (wireHasVerts && info[idx].hasVerts) {
+                        auto matchCost = [](const TopoDS_Vertex& va, const gp_Pnt& pa,
+                                            const TopoDS_Vertex& vb, const gp_Pnt& pb) -> double {
+                            return va.IsSame(vb) ? -1.0 : pa.SquareDistance(pb);
+                        };
+                        const double d00 = matchCost(endV[0], endP[0], info[idx].v0, info[idx].p0);
+                        const double d01 = matchCost(endV[0], endP[0], info[idx].v1, info[idx].p1);
+                        const double d10 = matchCost(endV[1], endP[1], info[idx].v0, info[idx].p0);
+                        const double d11 = matchCost(endV[1], endP[1], info[idx].v1, info[idx].p1);
+                        if (std::min(d00, d01) <= std::min(d10, d11)) {
+                            if (d00 <= d01) {
+                                endV[0] = info[idx].v1;
+                                endP[0] = info[idx].p1;
+                            }
+                            else {
+                                endV[0] = info[idx].v0;
+                                endP[0] = info[idx].p0;
+                            }
+                        }
+                        else {
+                            if (d10 <= d11) {
+                                endV[1] = info[idx].v1;
+                                endP[1] = info[idx].p1;
+                            }
+                            else {
+                                endV[1] = info[idx].v0;
+                                endP[1] = info[idx].p0;
+                            }
+                        }
+                    }
+                    else {
+                        wireHasVerts = false;
+                    }
                     break;
                 }
             }
-        } while (found);
+        }
 
         // Fix any topological issues of the wire
-        wires.push_back(fixWire(new_wire));
+        wires.push_back(fixWire(mkWire.Wire()));
     }
 }
 
