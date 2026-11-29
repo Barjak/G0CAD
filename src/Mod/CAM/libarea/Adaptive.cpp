@@ -2413,46 +2413,78 @@ std::pair<double, double> Adaptive2d::CalcCutArea(Point64 c1, Point64 c2, Cleare
         polygons.push_back(polygon);
     }
 
-    // 0.5) Rotate all geometry so the vector from c1 to c2 points up (y+)
+    // 0.5) Rotate all geometry in-place so the vector from c1 to c2 points up (y+)
     {
         const double angle = std::numbers::pi / 2 - atan2(c2.y - c1.y, c2.x - c1.x);
         const double ca = cos(angle);
         const double sa = sin(angle);
         c1 = {(long long)(ca * c1.x - sa * c1.y), (long long)(sa * c1.x + ca * c1.y)};
         c2 = {(long long)(ca * c2.x - sa * c2.y), (long long)(sa * c2.x + ca * c2.y)};
-        vector<vector<PointD>> rotatedPolygons;
         for (vector<PointD>& pgon : polygons) {
-            vector<PointD> rotated;
             for (auto& p : pgon) {
-                rotated.push_back({ca * p.x - sa * p.y, sa * p.x + ca * p.y});
+                const double nx = ca * p.x - sa * p.y;
+                const double ny = sa * p.x + ca * p.y;
+                p.x = nx;
+                p.y = ny;
             }
-            rotatedPolygons.push_back(rotated);
         }
-
-        polygons = rotatedPolygons;
     }
 
-    // 1) Find all x-coordinates of interest:
-    vector<double> xs;
+    const double xmin = (double)c2.x - toolRadiusScaled;
+    const double xmax = (double)c2.x + toolRadiusScaled;
+
+    struct SweepEdge
+    {
+        double xMin;
+        double xMax;
+        PointD p0;
+        PointD p1;
+        size_t ipolygon;
+    };
+
+    size_t totalVerts = 0;
     for (const auto& polygon : polygons) {
+        totalVerts += polygon.size();
+    }
+
+    // 1) Find all x-coordinates of interest within [xmin, xmax] and collect non-vertical edges
+    vector<double> xs;
+    xs.reserve(totalVerts + 16);
+    vector<SweepEdge> sweepEdges;
+    sweepEdges.reserve(totalVerts);
+
+    auto pushX = [&](double x) {
+        if (xmin <= x && x <= xmax) {
+            xs.push_back(x);
+        }
+    };
+
+    for (size_t ipolygon = 0; ipolygon < polygons.size(); ipolygon++) {
+        const auto& polygon = polygons[ipolygon];
+        const size_t n = polygon.size();
         // 1.a) All polygon vertices
         for (const auto& p : polygon) {
-            xs.push_back(p.x);
+            pushX(p.x);
         }
 
         // 1.b) Intersection of all polygons with c1
         // 1.c) Intersection of all polygons with c2
-        for (size_t i = 0; i < polygon.size(); i++) {
+        for (size_t i = 0; i < n; i++) {
             const auto& p0 = polygon[i];
-            const auto& p1 = polygon[(i + 1) % polygon.size()];
+            const auto& p1 = polygon[(i + 1) % n];
+            const double exMin = min(p0.x, p1.x);
+            const double exMax = max(p0.x, p1.x);
+            if (exMin < exMax && exMax > xmin && exMin < xmax) {
+                sweepEdges.push_back(SweepEdge {exMin, exMax, p0, p1, ipolygon});
+            }
             if (Line2CircleIntersect(c1, toolRadiusScaled, p0, p1, inters)) {
                 for (const auto p : inters) {
-                    xs.push_back(p.x);
+                    pushX(p.x);
                 }
             }
             if (Line2CircleIntersect(c2, toolRadiusScaled, p0, p1, inters)) {
                 for (const auto p : inters) {
-                    xs.push_back(p.x);
+                    pushX(p.x);
                 }
             }
         }
@@ -2462,34 +2494,29 @@ std::pair<double, double> Adaptive2d::CalcCutArea(Point64 c1, Point64 c2, Cleare
     {
         pair<PointD, PointD> res;
         if (Circle2CircleIntersect(c1, c2, toolRadiusScaled, res)) {
-            xs.push_back(res.first.x);
-            xs.push_back(res.second.x);
+            pushX(res.first.x);
+            pushX(res.second.x);
         }
     }
 
     // 1.f) Add c1's and c2's vertical tangents to the list
-    xs.push_back((double)c1.x - toolRadiusScaled);
-    xs.push_back((double)c1.x + toolRadiusScaled);
-
-    const double xmin = (double)c2.x - toolRadiusScaled;
-    const double xmax = (double)c2.x + toolRadiusScaled;
+    pushX((double)c1.x - toolRadiusScaled);
+    pushX((double)c1.x + toolRadiusScaled);
     xs.push_back(xmin);
     xs.push_back(xmax);
 
     // 1.g) x=c2.X
-    xs.push_back(c2.x);
+    pushX(c2.x);
 
-    // 2) Sort these x-coordinates. Discard all values before c2-r or after c2+r
-    {
-        vector<double> xfilter;
-        for (const double x : xs) {
-            if (xmin <= x && x <= xmax) {
-                xfilter.push_back(x);
-            }
+    // 2) Sort x-coordinates and sweep edges by xMin for O(E log E + X * K_active) slab sweep
+    std::sort(xs.begin(), xs.end());
+    std::sort(
+        sweepEdges.begin(),
+        sweepEdges.end(),
+        [](const SweepEdge& a, const SweepEdge& b) {
+            return a.xMin < b.xMin;
         }
-        xs = xfilter;
-        std::sort(xs.begin(), xs.end());
-    }
+    );
 
     const auto interpX = [](const PointD p0, const PointD p1, double x) {
         const double interp = (x - p0.x) / (p1.x - p0.x);
@@ -2497,8 +2524,24 @@ std::pair<double, double> Adaptive2d::CalcCutArea(Point64 c1, Point64 c2, Cleare
         return y;
     };
 
-    // 3) For each non-empty range in x, construct a vertical line through its midpoint
-    const vector<PointD> circles = {PointD(c2.x, c2.y), PointD(c1.x, c1.y)};
+    // 3) For each non-empty range in x, sweep active polygon edges + circles across its midpoint
+    struct YCrossing
+    {
+        double y;
+        size_t ishape;
+        size_t ipart;  // sweepEdge index for polygons, or 0/1 (top/bottom) for circles
+    };
+    const PointD circles[2] = {PointD(c2.x, c2.y), PointD(c1.x, c1.y)};
+    const size_t numPolys = polygons.size();
+    const double rSq = (double)toolRadiusScaled * (double)toolRadiusScaled;
+    vector<size_t> activeEdges;
+    activeEdges.reserve(min<size_t>(sweepEdges.size(), 64));
+    size_t nextEdge = 0;
+
+    vector<YCrossing> ys;
+    ys.reserve(32);
+    vector<uint8_t> outside(numPolys + 2, 0);
+
     double area = 0;
     double conventionalArea = 0;
     for (size_t ix = 0; ix + 1 < xs.size(); ix++) {
@@ -2509,59 +2552,58 @@ std::pair<double, double> Adaptive2d::CalcCutArea(Point64 c1, Point64 c2, Cleare
         }
         const double xtest = (x0 + x1) / 2;
 
-        // 3.a) Compute the intersection point(s) between the line and each polygon and circle. Keep
-        // track of which shape crossing each parameter came from (polygon index and edge index, or
-        // circle index and top/bottom flag)
-
-        // y, polygon index (or polygons.size() + circle index), edge index (or 0/1 for top/bottom half)
-        vector<tuple<double, size_t, size_t>> ys;
-
-        for (size_t ipolygon = 0; ipolygon < polygons.size(); ipolygon++) {
-            const auto& polygon = polygons[ipolygon];
-            for (size_t iedge = 0; iedge < polygon.size(); iedge++) {
-                const auto& p0 = polygon[iedge];
-                const auto& p1 = polygon[(iedge + 1) % polygon.size()];
-                // note: we skip if the edge is vertical, p0.x == p1.x == xtest
-                if (min(p0.x, p1.x) < xtest && max(p0.x, p1.x) > xtest) {
-                    const double y = interpX(p0, p1, xtest);
-                    ys.emplace_back(y, ipolygon, iedge);
-                }
+        // 3.a) Update active edge set for strictly increasing xtest
+        size_t writeIdx = 0;
+        for (size_t k = 0; k < activeEdges.size(); k++) {
+            const size_t eIdx = activeEdges[k];
+            if (sweepEdges[eIdx].xMax > xtest) {
+                activeEdges[writeIdx++] = eIdx;
             }
         }
+        activeEdges.resize(writeIdx);
 
-        for (size_t icircle = 0; icircle < circles.size(); icircle++) {
+        while (nextEdge < sweepEdges.size() && sweepEdges[nextEdge].xMin < xtest) {
+            if (sweepEdges[nextEdge].xMax > xtest) {
+                activeEdges.push_back(nextEdge);
+            }
+            nextEdge++;
+        }
+
+        // Compute crossings at xtest using only active edges and the 2 circles
+        ys.clear();
+        for (size_t eIdx : activeEdges) {
+            const SweepEdge& e = sweepEdges[eIdx];
+            const double y = interpX(e.p0, e.p1, xtest);
+            ys.push_back(YCrossing {y, e.ipolygon, eIdx});
+        }
+
+        for (size_t icircle = 0; icircle < 2; icircle++) {
             const PointD c = circles[icircle];
             const double dx = abs(xtest - c.x);
             if (dx < toolRadiusScaled) {  // skip tangent; xtest can't be a tangent anyway
-                const double dy = sqrt((toolRadiusScaled * toolRadiusScaled) - (dx * dx));
-                ys.emplace_back(c.y + dy, polygons.size() + icircle, 0);
-                ys.emplace_back(c.y - dy, polygons.size() + icircle, 1);
+                const double dy = sqrt(rSq - (dx * dx));
+                ys.push_back(YCrossing {c.y + dy, numPolys + icircle, 0});
+                ys.push_back(YCrossing {c.y - dy, numPolys + icircle, 1});
             }
         }
 
-        // 3.b) Sort these intersection on their y-coordinate.
-        std::sort(
-            ys.begin(),
-            ys.end(),
-            [](const std::tuple<double, size_t, size_t>& a,
-               const std::tuple<double, size_t, size_t>& b) {
-                return std::get<0>(a) < std::get<0>(b);
-            }
-        );
+        // 3.b) Sort these intersections on their y-coordinate.
+        std::sort(ys.begin(), ys.end(), [](const YCrossing& a, const YCrossing& b) {
+            return a.y < b.y;
+        });
 
         // 3.c) Loop over y-coordinates. At each, we will update state to account for stepping over
         // that crossing:
         //     Init (i.e. y=-inf): outsideCount = 1 (outside c2 and inside all other shapes)
-        std::vector<bool> outside;
-        outside.reserve(polygons.size() + circles.size());
-        for (size_t i = 0; i < polygons.size() + circles.size(); i++) {
-            outside.push_back(i == (polygons.size()));  // poly_0, ..., poly_n-1, c2, c1
-        }
+        std::fill(outside.begin(), outside.end(), 0);
+        outside[numPolys] = 1;  // poly_0, ..., poly_n-1, c2, c1
         int outsideCount = 1;
-        for (const auto& [_, ishape, ipart] : ys) {
-            const bool prevOutside = outside[ishape];
+        for (const YCrossing& cr : ys) {
+            const size_t ishape = cr.ishape;
+            const size_t ipart = cr.ipart;
+            const bool prevOutside = outside[ishape] != 0;
             const int prevCount = outsideCount;
-            outside[ishape] = !outside[ishape];
+            outside[ishape] = prevOutside ? 0 : 1;
             outsideCount += prevOutside ? -1 : 1;
 
             // Sign
@@ -2570,13 +2612,11 @@ std::pair<double, double> Adaptive2d::CalcCutArea(Point64 c1, Point64 c2, Cleare
             const double entranceExitSign = prevOutside ? -1 : 1;
 
             if (outsideCount == 0 || prevCount == 0) {
-                if (ishape < polygons.size()) {
+                if (ishape < numPolys) {
                     // crossed a polygon
-                    const auto& polygon = polygons[ishape];
-                    const auto& p0 = polygon[ipart];
-                    const auto& p1 = polygon[(ipart + 1) % polygon.size()];
-                    const auto y0 = interpX(p0, p1, x0);
-                    const auto y1 = interpX(p0, p1, x1);
+                    const SweepEdge& e = sweepEdges[ipart];
+                    const auto y0 = interpX(e.p0, e.p1, x0);
+                    const auto y1 = interpX(e.p0, e.p1, x1);
                     const double newArea = (y0 + y1) / 2 * (x1 - x0);
                     area += entranceExitSign * newArea;
                     if (xtest < c2.x) {
@@ -2585,7 +2625,7 @@ std::pair<double, double> Adaptive2d::CalcCutArea(Point64 c1, Point64 c2, Cleare
                 }
                 else {
                     // crossed a circle
-                    const auto c = circles[ishape - polygons.size()];
+                    const auto c = circles[ishape - numPolys];
                     const double circleSign = ipart == 0 ? 1 : -1;
 
                     // first, compute area of sector - area of triangle = area of segment
@@ -2595,15 +2635,10 @@ std::pair<double, double> Adaptive2d::CalcCutArea(Point64 c1, Point64 c2, Cleare
                     // clamp is required only because of floating point rounding errors
                     const double phi0 = acos(clamp((x0 - c.x) / toolRadiusScaled)) * circleSign;
                     const double phi1 = acos(clamp((x1 - c.x) / toolRadiusScaled)) * circleSign;
-                    const double areaSector = toolRadiusScaled * toolRadiusScaled / 2
-                        * abs(phi1 - phi0);
+                    const double areaSector = rSq / 2 * abs(phi1 - phi0);
 
-                    const double y0 = c.y
-                        + circleSign
-                            * sqrt(toolRadiusScaled * toolRadiusScaled - (x0 - c.x) * (x0 - c.x));
-                    const double y1 = c.y
-                        + circleSign
-                            * sqrt(toolRadiusScaled * toolRadiusScaled - (x1 - c.x) * (x1 - c.x));
+                    const double y0 = c.y + circleSign * sqrt(rSq - (x0 - c.x) * (x0 - c.x));
+                    const double y1 = c.y + circleSign * sqrt(rSq - (x1 - c.x) * (x1 - c.x));
                     const double tbase = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
                     const double tmidx = (x0 + x1) / 2;
                     const double tmidy = (y0 + y1) / 2;
