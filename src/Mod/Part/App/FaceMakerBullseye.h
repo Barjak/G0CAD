@@ -95,7 +95,7 @@ protected:
     class PartExport FaceDriller
     {
     public:
-        FaceDriller(const gp_Pln& plane, TopoDS_Wire outerWire);
+        FaceDriller(const gp_Pln& plane, TopoDS_Wire outerWire, const Bnd_Box* outerBox = nullptr);
         ~FaceDriller();
 
         /// Hit test result
@@ -134,12 +134,31 @@ protected:
         static int getWireDirection(const gp_Pln& plane, const TopoDS_Wire& w);
 
     private:
+        struct UVBox
+        {
+            double uMin {0.0};
+            double uMax {0.0};
+            double vMin {0.0};
+            double vMax {0.0};
+        };
+
+        static UVBox projectBoxToPlaneUV(const gp_Pln& plane, const Bnd_Box& box);
+        void registerHoleUVBox(const UVBox& box);
+        void rebuildHoleGrid();
+        bool pointNearAnyHole(double u, double v, double tol, std::vector<size_t>& candidates) const;
+
         gp_Pln myPlane;
         TopoDS_Face myFace;
         TopoDS_Face myFaceBound;
         TopoShape myTopoFace;
         TopoShape myTopoFaceBound;
         std::vector<WireInfo> myHoles;
+        UVBox myOuterUV;
+        std::vector<UVBox> myHoleUVBoxes;
+        static constexpr int HoleGridN = 32;
+        std::vector<std::vector<size_t>> myHoleGrid;
+        double myHoleCellU {1.0};
+        double myHoleCellV {1.0};
         Handle(Geom_Surface) myHPlane;
         std::unique_ptr<WireJoiner> myJoiner;
     };

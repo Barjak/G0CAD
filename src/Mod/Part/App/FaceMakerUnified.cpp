@@ -37,6 +37,7 @@
 #include <TopoDS.hxx>
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <set>
 
@@ -91,10 +92,17 @@ int findRoot(std::vector<int>& parent, int i)
 // (null for non-closed wires), so callers can reuse them.
 // Wires that partially overlap share a group; full containment (hole-in-outer)
 // is NOT grouped — even-odd handles that.
+struct WireBox6
+{
+    double xMin {0.0}, xMax {0.0}, yMin {0.0}, yMax {0.0}, zMin {0.0}, zMax {0.0};
+    bool valid {false};
+};
+
 struct OverlapResult
 {
     std::vector<int> groups;
     std::vector<TopoDS_Face> wireFaces;
+    std::vector<WireBox6> wireBoxes;
 };
 
 OverlapResult findOverlapGroups(const std::vector<TopoDS_Wire>& wires, const gp_Pln& plane)
@@ -103,12 +111,14 @@ OverlapResult findOverlapGroups(const std::vector<TopoDS_Wire>& wires, const gp_
     OverlapResult out;
     out.groups.resize(n);
     out.wireFaces.resize(n);
+    out.wireBoxes.resize(n);
     std::iota(out.groups.begin(), out.groups.end(), 0);
 
     std::vector<Bnd_Box> boxes(n);
     std::vector<double> areas(n, 0.0);
+    std::vector<int> closedIndices;
+    closedIndices.reserve(n);
 
-    int closedCount = 0;
     for (int i = 0; i < n; ++i) {
         if (!BRep_Tool::IsClosed(wires[i])) {
             continue;
@@ -116,21 +126,44 @@ OverlapResult findOverlapGroups(const std::vector<TopoDS_Wire>& wires, const gp_
         out.wireFaces[i] = makeFaceFromWire(wires[i], plane);
         if (!out.wireFaces[i].IsNull()) {
             BRepBndLib::AddOptimal(wires[i], boxes[i], Standard_False);
+            if (!boxes[i].IsVoid()) {
+                boxes[i].Get(
+                    out.wireBoxes[i].xMin,
+                    out.wireBoxes[i].yMin,
+                    out.wireBoxes[i].zMin,
+                    out.wireBoxes[i].xMax,
+                    out.wireBoxes[i].yMax,
+                    out.wireBoxes[i].zMax
+                );
+                out.wireBoxes[i].valid = true;
+            }
             areas[i] = shapeArea(out.wireFaces[i]);
-            ++closedCount;
+            closedIndices.push_back(i);
         }
     }
-    if (closedCount < 2) {
+    if (closedIndices.size() < 2) {
         return out;
     }
 
+    // X-axis sweep-and-prune over closed wire AABBs (O(N log N + K_overlap))
+    std::sort(closedIndices.begin(), closedIndices.end(), [&out](int a, int b) {
+        return out.wireBoxes[a].xMin < out.wireBoxes[b].xMin;
+    });
+
     const double tol = Precision::Confusion();
-    for (int i = 0; i < n; ++i) {
-        if (out.wireFaces[i].IsNull()) {
-            continue;
-        }
-        for (int j = i + 1; j < n; ++j) {
-            if (out.wireFaces[j].IsNull() || boxes[i].IsOut(boxes[j])) {
+    for (size_t a = 0; a < closedIndices.size(); ++a) {
+        const int i = closedIndices[a];
+        const WireBox6& bi = out.wireBoxes[i];
+        for (size_t b = a + 1; b < closedIndices.size(); ++b) {
+            const int j = closedIndices[b];
+            const WireBox6& bj = out.wireBoxes[j];
+            if (bi.valid && bj.valid && bj.xMin > bi.xMax + tol) {
+                break;
+            }
+            if (findRoot(out.groups, i) == findRoot(out.groups, j)) {
+                continue;
+            }
+            if (boxes[i].IsOut(boxes[j])) {
                 continue;
             }
             BRepAlgoAPI_Common common(out.wireFaces[i], out.wireFaces[j]);
@@ -198,6 +231,34 @@ void FaceMakerUnified::Build_Essence()
         OverlapResult overlap = findOverlapGroups(myWires, plane);
         const auto& groups = overlap.groups;
         const auto& wireFaces = overlap.wireFaces;
+        const auto& wireBoxes = overlap.wireBoxes;
+
+        // Build X-sorted interval index with prefix-max xMax over valid wireFaces (O(W log W))
+        struct IndexedWireFace
+        {
+            size_t idx;
+            WireBox6 box;
+            double prefixMaxX;
+        };
+        std::vector<IndexedWireFace> wfIndex;
+        wfIndex.reserve(wireFaces.size());
+        for (size_t i = 0; i < wireFaces.size(); ++i) {
+            if (!wireFaces[i].IsNull() && wireBoxes[i].valid) {
+                wfIndex.push_back(IndexedWireFace {i, wireBoxes[i], 0.0});
+            }
+        }
+        std::sort(wfIndex.begin(), wfIndex.end(), [](const IndexedWireFace& a, const IndexedWireFace& b) {
+            return a.box.xMin < b.box.xMin;
+        });
+        double runMaxX = -std::numeric_limits<double>::infinity();
+        for (auto& entry : wfIndex) {
+            runMaxX = std::max(runMaxX, entry.box.xMax);
+            entry.prefixMaxX = runMaxX;
+        }
+
+        const double tol = Precision::Confusion();
+        std::vector<int> groupStamp(groups.size(), 0);
+        int curStamp = 0;
 
         Handle(IntTools_Context) ctx = new IntTools_Context();
         for (const auto& face : allFaces) {
@@ -208,17 +269,42 @@ void FaceMakerUnified::Build_Essence()
                 continue;
             }
 
-            // Count how many overlap groups contain this point.
-            // A group "contains" the point if ANY wire in the group does.
-            std::set<int> containingGroups;
-            for (size_t i = 0; i < wireFaces.size(); ++i) {
-                if (!wireFaces[i].IsNull()
-                    && ctx->IsPointInFace(pt, wireFaces[i], Precision::Confusion())) {
-                    containingGroups.insert(groups[i]);
+            // Count how many overlap groups contain this point using X-interval + 3D AABB pruning
+            // and O(1) stamp deduplication instead of scanning all W wireFaces per face.
+            ++curStamp;
+            int groupCount = 0;
+            const double px = pt.X();
+            const double py = pt.Y();
+            const double pz = pt.Z();
+
+            auto hi = std::upper_bound(
+                wfIndex.begin(),
+                wfIndex.end(),
+                px + tol,
+                [](double val, const IndexedWireFace& entry) {
+                    return val < entry.box.xMin;
+                }
+            );
+            for (size_t k = static_cast<size_t>(hi - wfIndex.begin()); k-- > 0;) {
+                const IndexedWireFace& entry = wfIndex[k];
+                if (entry.prefixMaxX < px - tol) {
+                    break;
+                }
+                if (entry.box.xMax < px - tol || py < entry.box.yMin - tol
+                    || py > entry.box.yMax + tol || pz < entry.box.zMin - tol
+                    || pz > entry.box.zMax + tol) {
+                    continue;
+                }
+                const int g = groups[entry.idx];
+                if (groupStamp[g] == curStamp) {
+                    continue;
+                }
+                if (ctx->IsPointInFace(pt, wireFaces[entry.idx], tol)) {
+                    groupStamp[g] = curStamp;
+                    ++groupCount;
                 }
             }
 
-            int groupCount = static_cast<int>(containingGroups.size());
             if (groupCount == 0 || groupCount % 2 == 1) {
                 myShapesToReturn.push_back(face);
             }

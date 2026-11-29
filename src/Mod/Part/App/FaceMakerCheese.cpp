@@ -23,6 +23,9 @@
  ***************************************************************************/
 
 #include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <numeric>
 #include <Bnd_Box.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -30,6 +33,7 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepBndLib.hxx>
+#include <ElSLib.hxx>
 #include <Geom_Plane.hxx>
 #include <IntTools_FClass2d.hxx>
 #include <Precision.hxx>
@@ -200,33 +204,141 @@ TopoDS_Shape FaceMakerCheese::makeFace(const std::vector<TopoDS_Wire>& w)
         return {};
     }
 
-    // FIXME: Need a safe method to sort wire that the outermost one comes last
-    //  Currently it's done with the diagonal lengths of the bounding boxes
-    std::vector<TopoDS_Wire> wires = w;
-    std::sort(wires.begin(), wires.end(), Wire_Compare());
-    std::list<TopoDS_Wire> wire_list;
-    wire_list.insert(wire_list.begin(), wires.rbegin(), wires.rend());
+    // Precompute bounding boxes, square extents, and first vertex ONCE per wire (O(W))
+    struct CachedWire
+    {
+        TopoDS_Wire wire;
+        Bnd_Box box;
+        double sqExtent {0.0};
+        double xMin {0.0}, xMax {0.0}, yMin {0.0}, yMax {0.0}, zMin {0.0}, zMax {0.0};
+        gp_Pnt firstPnt;
+        bool hasVertex {false};
+    };
+
+    const size_t n = w.size();
+    std::vector<CachedWire> cached(n);
+    for (size_t i = 0; i < n; ++i) {
+        cached[i].wire = w[i];
+        if (!w[i].IsNull()) {
+            BRepBndLib::Add(w[i], cached[i].box);
+            cached[i].box.SetGap(0.0);
+            if (!cached[i].box.IsVoid()) {
+                cached[i].sqExtent = cached[i].box.SquareExtent();
+                cached[i].box.Get(
+                    cached[i].xMin,
+                    cached[i].yMin,
+                    cached[i].zMin,
+                    cached[i].xMax,
+                    cached[i].yMax,
+                    cached[i].zMax
+                );
+            }
+            TopExp_Explorer xp(w[i], TopAbs_VERTEX);
+            if (xp.More()) {
+                cached[i].firstPnt = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
+                cached[i].hasVertex = true;
+            }
+        }
+    }
+
+    // Sort descending by bounding box diagonal length (largest outer wires first)
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&cached](size_t a, size_t b) {
+        return cached[a].sqExtent > cached[b].sqExtent;
+    });
+
+    // Build X-sorted index of wires by their first vertex for O(log W + K) spatial lookup
+    std::vector<size_t> xOrder;
+    xOrder.reserve(n);
+    for (size_t rank = 0; rank < n; ++rank) {
+        if (cached[order[rank]].hasVertex) {
+            xOrder.push_back(rank);
+        }
+    }
+    std::sort(xOrder.begin(), xOrder.end(), [&cached, &order](size_t r1, size_t r2) {
+        return cached[order[r1]].firstPnt.X() < cached[order[r2]].firstPnt.X();
+    });
+
+    const double prec = Precision::Confusion();
+    std::vector<uint8_t> consumed(n, 0);
+    std::vector<size_t> matchedRanks;
 
     // separate the wires into several independent faces
     std::list<std::list<TopoDS_Wire>> sep_wire_list;
-    while (!wire_list.empty()) {
-        std::list<TopoDS_Wire> sep_list;
-        TopoDS_Wire wire = wire_list.front();
-        wire_list.pop_front();
-        sep_list.push_back(wire);
+    for (size_t outerRank = 0; outerRank < n; ++outerRank) {
+        if (consumed[outerRank]) {
+            continue;
+        }
+        consumed[outerRank] = 1;
+        const CachedWire& outer = cached[order[outerRank]];
 
-        std::list<TopoDS_Wire>::iterator it = wire_list.begin();
-        while (it != wire_list.end()) {
-            if (isInside(wire, *it)) {
-                sep_list.push_back(*it);
-                it = wire_list.erase(it);
+        std::list<TopoDS_Wire> sep_list;
+        sep_list.push_back(outer.wire);
+
+        if (!outer.box.IsVoid() && !xOrder.empty()) {
+            // Find candidate remaining wires whose first vertex falls inside outer.box X-range
+            const double qMinX = outer.xMin - prec;
+            const double qMaxX = outer.xMax + prec;
+            auto lo = std::lower_bound(
+                xOrder.begin(),
+                xOrder.end(),
+                qMinX,
+                [&cached, &order](size_t rank, double val) {
+                    return cached[order[rank]].firstPnt.X() < val;
+                }
+            );
+
+            // Lazily build face + IntTools_FClass2d ONCE per outer wire (only if a candidate overlaps)
+            bool classifierReady = false;
+            TopoDS_Face outerFace;
+            gp_Pln outerPlane;
+            std::unique_ptr<IntTools_FClass2d> class2d;
+
+            matchedRanks.clear();
+            for (auto it = lo; it != xOrder.end(); ++it) {
+                const size_t candRank = *it;
+                const CachedWire& cand = cached[order[candRank]];
+                if (cand.firstPnt.X() > qMaxX) {
+                    break;
+                }
+                if (candRank <= outerRank || consumed[candRank]) {
+                    continue;
+                }
+                if (cand.firstPnt.Y() < outer.yMin - prec || cand.firstPnt.Y() > outer.yMax + prec
+                    || cand.firstPnt.Z() < outer.zMin - prec || cand.firstPnt.Z() > outer.zMax + prec) {
+                    continue;
+                }
+                if (outer.box.IsOut(cand.box)) {
+                    continue;
+                }
+                if (!classifierReady) {
+                    BRepBuilderAPI_MakeFace mkFace(outer.wire);
+                    if (!mkFace.IsDone()) {
+                        throw Standard_Failure("Failed to create a face from wire in sketch");
+                    }
+                    outerFace = validateFace(mkFace.Face());
+                    BRepAdaptor_Surface adapt(outerFace);
+                    outerPlane = adapt.Plane();
+                    class2d = std::make_unique<IntTools_FClass2d>(outerFace, prec);
+                    classifierReady = true;
+                }
+                double u, v;
+                ElSLib::Parameters(outerPlane, cand.firstPnt, u, v);
+                if (class2d->Perform(gp_Pnt2d(u, v)) == TopAbs_IN) {
+                    matchedRanks.push_back(candRank);
+                }
             }
-            else {
-                ++it;
+
+            // Preserve original descending-extent insertion order
+            std::sort(matchedRanks.begin(), matchedRanks.end());
+            for (size_t r : matchedRanks) {
+                consumed[r] = 1;
+                sep_list.push_back(cached[order[r]].wire);
             }
         }
 
-        sep_wire_list.push_back(sep_list);
+        sep_wire_list.push_back(std::move(sep_list));
     }
 
     if (sep_wire_list.size() == 1) {

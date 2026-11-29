@@ -29,14 +29,19 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepLib_FindSurface.hxx>
+#include <ElSLib.hxx>
+#include <GeomAdaptor_Surface.hxx>
 #include <Geom_Plane.hxx>
-#include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <Precision.hxx>
 #include <Standard_Failure.hxx>
 #include <TopoDS.hxx>
 #include <TopExp_Explorer.hxx>
 #include <QtGlobal>
 #include <TopExp.hxx>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
 
 #include "FaceMakerBullseye.h"
 #include "FaceMakerCheese.h"
@@ -119,19 +124,98 @@ void FaceMakerBullseye::Build_Essence()
     // Sort wires by length of diagonal of bounding box.
     std::stable_sort(wireInfos.begin(), wireInfos.end());
 
+    // Precompute global UV extents on the common plane for spatial-grid face lookup
+    auto projectBoxUV = [&plane](const Bnd_Box& box, double& uMin, double& uMax, double& vMin, double& vMax) {
+        double xMin, yMin, zMin, xMax, yMax, zMax;
+        box.Get(xMin, yMin, zMin, xMax, yMax, zMax);
+        const double xs[2] = {xMin, xMax};
+        const double ys[2] = {yMin, yMax};
+        const double zs[2] = {zMin, zMax};
+        uMin = std::numeric_limits<double>::infinity();
+        uMax = -std::numeric_limits<double>::infinity();
+        vMin = std::numeric_limits<double>::infinity();
+        vMax = -std::numeric_limits<double>::infinity();
+        for (int ix = 0; ix < 2; ++ix) {
+            for (int iy = 0; iy < 2; ++iy) {
+                for (int iz = 0; iz < 2; ++iz) {
+                    double u, v;
+                    ElSLib::Parameters(plane, gp_Pnt(xs[ix], ys[iy], zs[iz]), u, v);
+                    uMin = std::min(uMin, u);
+                    uMax = std::max(uMax, u);
+                    vMin = std::min(vMin, v);
+                    vMax = std::max(vMax, v);
+                }
+            }
+        }
+    };
+
+    double globUMin = std::numeric_limits<double>::infinity();
+    double globUMax = -std::numeric_limits<double>::infinity();
+    double globVMin = std::numeric_limits<double>::infinity();
+    double globVMax = -std::numeric_limits<double>::infinity();
+    double maxVertexTol = Precision::Confusion();
+    struct WireUVCache
+    {
+        double uMin, uMax, vMin, vMax;
+        double ptU, ptV, ptTol;
+    };
+    std::vector<WireUVCache> wireUVs(wireInfos.size());
+    for (size_t idx = 0; idx < wireInfos.size(); ++idx) {
+        auto& uv = wireUVs[idx];
+        projectBoxUV(wireInfos[idx].bound, uv.uMin, uv.uMax, uv.vMin, uv.vMax);
+        globUMin = std::min(globUMin, uv.uMin);
+        globUMax = std::max(globUMax, uv.uMax);
+        globVMin = std::min(globVMin, uv.vMin);
+        globVMax = std::max(globVMax, uv.vMax);
+        TopoDS_Vertex vtx = TopoDS::Vertex(wireInfos[idx].wire.getSubShape(TopAbs_VERTEX, 1));
+        uv.ptTol = BRep_Tool::Tolerance(vtx);
+        maxVertexTol = std::max(maxVertexTol, uv.ptTol);
+        ElSLib::Parameters(plane, BRep_Tool::Pnt(vtx), uv.ptU, uv.ptV);
+    }
+
+    const int gridN = wireInfos.size() >= 32 ? 64 : 1;
+    const double cellU = std::max((globUMax - globUMin) / gridN, Precision::Confusion());
+    const double cellV = std::max((globVMax - globVMin) / gridN, Precision::Confusion());
+    auto clampCell = [gridN](int c) {
+        return std::max(0, std::min(gridN - 1, c));
+    };
+
+    std::vector<size_t> activeWireIndices(wireInfos.size());
+    for (size_t idx = 0; idx < wireInfos.size(); ++idx) {
+        activeWireIndices[idx] = idx;
+    }
+
     for (int i = 0; i < (reuseInnerWire ? 2 : 1); ++i) {
         // add wires one by one to current set of faces.
         std::vector<std::unique_ptr<FaceDriller>> faces;
-        for (auto it = wireInfos.begin(); it != wireInfos.end();) {
+        std::vector<std::array<double, 4>> faceUVBoxes;
+        std::vector<std::vector<size_t>> faceGrid;
+        if (gridN > 1) {
+            faceGrid.resize(static_cast<size_t>(gridN) * gridN);
+        }
+        std::vector<size_t> nextActiveWireIndices;
+        if (i == 0 && reuseInnerWire) {
+            nextActiveWireIndices.reserve(activeWireIndices.size());
+        }
+
+        for (size_t wIdx : activeWireIndices) {
+            const WireInfo& wInfo = wireInfos[wIdx];
+            const WireUVCache& wUV = wireUVs[wIdx];
 
             // test if this wire is on any of existing faces (if yes, it's a hole;
             //  if no, it's a beginning of a new face).
             FaceDriller* foundFace = nullptr;
             bool hitted = false;
-            for (auto rit = faces.rbegin(); rit != faces.rend(); ++rit) {
-                switch ((*rit)->hitTest(it->wire)) {
+
+            auto testFace = [&](size_t fIdx) {
+                const auto& fb = faceUVBoxes[fIdx];
+                if (wUV.ptU < fb[0] - wUV.ptTol || wUV.ptU > fb[1] + wUV.ptTol
+                    || wUV.ptV < fb[2] - wUV.ptTol || wUV.ptV > fb[3] + wUV.ptTol) {
+                    return;
+                }
+                switch (faces[fIdx]->hitTest(wInfo.wire)) {
                     case FaceDriller::HitTest::Hit:
-                        foundFace = rit->get();
+                        foundFace = faces[fIdx].get();
                         hitted = true;
                         break;
                     case FaceDriller::HitTest::HitOuter:
@@ -143,14 +227,29 @@ void FaceMakerBullseye::Build_Essence()
                     default:
                         break;
                 }
+            };
+
+            if (gridN > 1) {
+                const int cu = clampCell(static_cast<int>(std::floor((wUV.ptU - globUMin) / cellU)));
+                const int cv = clampCell(static_cast<int>(std::floor((wUV.ptV - globVMin) / cellV)));
+                const auto& bucket = faceGrid[static_cast<size_t>(cv) * gridN + cu];
+                // Iterate in reverse insertion order to match faces.rbegin()..faces.rend()
+                for (auto rit = bucket.rbegin(); rit != bucket.rend(); ++rit) {
+                    testFace(*rit);
+                }
+            }
+            else {
+                for (size_t fIdx = faces.size(); fIdx-- > 0;) {
+                    testFace(fIdx);
+                }
             }
 
-            TopoDS_Wire w = TopoDS::Wire(it->wire.getShape());
+            TopoDS_Wire w = TopoDS::Wire(wInfo.wire.getShape());
 
             if (foundFace) {
                 // wire is on a face.
                 if (reuseInnerWire) {
-                    foundFace->addHole(*it, mySourceShapes);
+                    foundFace->addHole(wInfo, mySourceShapes);
                 }
                 else {
                     foundFace->addHole(w);
@@ -158,18 +257,38 @@ void FaceMakerBullseye::Build_Essence()
             }
             else {
                 // wire is not on a face. Start a new face.
-                faces.push_back(std::make_unique<FaceDriller>(plane, w));
+                const size_t newFaceIdx = faces.size();
+                faces.push_back(std::make_unique<FaceDriller>(plane, w, &wInfo.bound));
+                faceUVBoxes.push_back({wUV.uMin, wUV.uMax, wUV.vMin, wUV.vMax});
+                if (gridN > 1) {
+                    const int u0 = clampCell(
+                        static_cast<int>(std::floor((wUV.uMin - maxVertexTol - globUMin) / cellU))
+                    );
+                    const int u1 = clampCell(
+                        static_cast<int>(std::floor((wUV.uMax + maxVertexTol - globUMin) / cellU))
+                    );
+                    const int v0 = clampCell(
+                        static_cast<int>(std::floor((wUV.vMin - maxVertexTol - globVMin) / cellV))
+                    );
+                    const int v1 = clampCell(
+                        static_cast<int>(std::floor((wUV.vMax + maxVertexTol - globVMin) / cellV))
+                    );
+                    for (int cv = v0; cv <= v1; ++cv) {
+                        for (int cu = u0; cu <= u1; ++cu) {
+                            faceGrid[static_cast<size_t>(cv) * gridN + cu].push_back(newFaceIdx);
+                        }
+                    }
+                }
             }
 
-            if (i == 0 && reuseInnerWire && !hitted) {
-                // If reuseInnerWire, then discard the outer-most wire, and
-                // retry so that the previous hole (and nested hole) wires can
-                // become outer wire for new faces.
-                it = wireInfos.erase(it);
+            if (i == 0 && reuseInnerWire && hitted) {
+                // Keep inner/hit wires for pass 2 (outer-most wires discarded in O(W))
+                nextActiveWireIndices.push_back(wIdx);
             }
-            else {
-                ++it;
-            }
+        }
+
+        if (i == 0 && reuseInnerWire) {
+            activeWireIndices = std::move(nextActiveWireIndices);
         }
 
         // and we are done!
@@ -180,7 +299,159 @@ void FaceMakerBullseye::Build_Essence()
 }
 
 
-FaceMakerBullseye::FaceDriller::FaceDriller(const gp_Pln& plane, TopoDS_Wire outerWire)
+FaceMakerBullseye::FaceDriller::UVBox FaceMakerBullseye::FaceDriller::projectBoxToPlaneUV(
+    const gp_Pln& plane,
+    const Bnd_Box& box
+)
+{
+    UVBox out;
+    if (box.IsVoid()) {
+        return out;
+    }
+    double xMin, yMin, zMin, xMax, yMax, zMax;
+    box.Get(xMin, yMin, zMin, xMax, yMax, zMax);
+    const double xs[2] = {xMin, xMax};
+    const double ys[2] = {yMin, yMax};
+    const double zs[2] = {zMin, zMax};
+    out.uMin = std::numeric_limits<double>::infinity();
+    out.uMax = -std::numeric_limits<double>::infinity();
+    out.vMin = std::numeric_limits<double>::infinity();
+    out.vMax = -std::numeric_limits<double>::infinity();
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                double u, v;
+                ElSLib::Parameters(plane, gp_Pnt(xs[ix], ys[iy], zs[iz]), u, v);
+                out.uMin = std::min(out.uMin, u);
+                out.uMax = std::max(out.uMax, u);
+                out.vMin = std::min(out.vMin, v);
+                out.vMax = std::max(out.vMax, v);
+            }
+        }
+    }
+    return out;
+}
+
+void FaceMakerBullseye::FaceDriller::registerHoleUVBox(const UVBox& box)
+{
+    const size_t hIdx = myHoleUVBoxes.size();
+    myHoleUVBoxes.push_back(box);
+    if (myHoleGrid.empty()) {
+        if (myHoleUVBoxes.size() > 16) {
+            rebuildHoleGrid();
+        }
+        return;
+    }
+    const double pad = Precision::Confusion();
+    const int u0 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((box.uMin - pad - myOuterUV.uMin) / myHoleCellU)))
+    );
+    const int u1 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((box.uMax + pad - myOuterUV.uMin) / myHoleCellU)))
+    );
+    const int v0 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((box.vMin - pad - myOuterUV.vMin) / myHoleCellV)))
+    );
+    const int v1 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((box.vMax + pad - myOuterUV.vMin) / myHoleCellV)))
+    );
+    for (int cv = v0; cv <= v1; ++cv) {
+        for (int cu = u0; cu <= u1; ++cu) {
+            myHoleGrid[static_cast<size_t>(cv) * HoleGridN + cu].push_back(hIdx);
+        }
+    }
+}
+
+void FaceMakerBullseye::FaceDriller::rebuildHoleGrid()
+{
+    myHoleCellU = std::max((myOuterUV.uMax - myOuterUV.uMin) / HoleGridN, Precision::Confusion());
+    myHoleCellV = std::max((myOuterUV.vMax - myOuterUV.vMin) / HoleGridN, Precision::Confusion());
+    myHoleGrid.assign(static_cast<size_t>(HoleGridN) * HoleGridN, {});
+    const double pad = Precision::Confusion();
+    for (size_t hIdx = 0; hIdx < myHoleUVBoxes.size(); ++hIdx) {
+        const UVBox& box = myHoleUVBoxes[hIdx];
+        const int u0 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((box.uMin - pad - myOuterUV.uMin) / myHoleCellU)))
+        );
+        const int u1 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((box.uMax + pad - myOuterUV.uMin) / myHoleCellU)))
+        );
+        const int v0 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((box.vMin - pad - myOuterUV.vMin) / myHoleCellV)))
+        );
+        const int v1 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((box.vMax + pad - myOuterUV.vMin) / myHoleCellV)))
+        );
+        for (int cv = v0; cv <= v1; ++cv) {
+            for (int cu = u0; cu <= u1; ++cu) {
+                myHoleGrid[static_cast<size_t>(cv) * HoleGridN + cu].push_back(hIdx);
+            }
+        }
+    }
+}
+
+bool FaceMakerBullseye::FaceDriller::pointNearAnyHole(
+    double u,
+    double v,
+    double tol,
+    std::vector<size_t>& candidates
+) const
+{
+    candidates.clear();
+    if (myHoleUVBoxes.empty()) {
+        return false;
+    }
+    if (myHoleGrid.empty()) {
+        for (size_t i = 0; i < myHoleUVBoxes.size(); ++i) {
+            const UVBox& b = myHoleUVBoxes[i];
+            if (u >= b.uMin - tol && u <= b.uMax + tol && v >= b.vMin - tol && v <= b.vMax + tol) {
+                candidates.push_back(i);
+            }
+        }
+        return !candidates.empty();
+    }
+    const int u0 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((u - tol - myOuterUV.uMin) / myHoleCellU)))
+    );
+    const int u1 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((u + tol - myOuterUV.uMin) / myHoleCellU)))
+    );
+    const int v0 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((v - tol - myOuterUV.vMin) / myHoleCellV)))
+    );
+    const int v1 = std::max(
+        0,
+        std::min(HoleGridN - 1, static_cast<int>(std::floor((v + tol - myOuterUV.vMin) / myHoleCellV)))
+    );
+    for (int cv = v0; cv <= v1; ++cv) {
+        for (int cu = u0; cu <= u1; ++cu) {
+            for (size_t hIdx : myHoleGrid[static_cast<size_t>(cv) * HoleGridN + cu]) {
+                const UVBox& b = myHoleUVBoxes[hIdx];
+                if (u >= b.uMin - tol && u <= b.uMax + tol && v >= b.vMin - tol && v <= b.vMax + tol) {
+                    candidates.push_back(hIdx);
+                }
+            }
+        }
+    }
+    return !candidates.empty();
+}
+
+FaceMakerBullseye::FaceDriller::FaceDriller(
+    const gp_Pln& plane,
+    TopoDS_Wire outerWire,
+    const Bnd_Box* outerBox
+)
 {
     this->myPlane = plane;
     this->myFace = TopoDS_Face();
@@ -188,6 +459,15 @@ FaceMakerBullseye::FaceDriller::FaceDriller(const gp_Pln& plane, TopoDS_Wire out
     // Ensure correct orientation of the wire.
     if (getWireDirection(myPlane, outerWire) < 0) {
         outerWire.Reverse();
+    }
+
+    if (outerBox && !outerBox->IsVoid()) {
+        myOuterUV = projectBoxToPlaneUV(myPlane, *outerBox);
+    }
+    else {
+        Bnd_Box box;
+        BRepBndLib::AddOptimal(outerWire, box, Standard_False);
+        myOuterUV = projectBoxToPlaneUV(myPlane, box);
     }
 
     myHPlane = new Geom_Plane(this->myPlane);
@@ -204,13 +484,31 @@ FaceMakerBullseye::FaceDriller::HitTest FaceMakerBullseye::FaceDriller::hitTest(
 ) const
 {
     auto vertex = TopoDS::Vertex(shape.getSubShape(TopAbs_VERTEX, 1));
+    double tol = BRep_Tool::Tolerance(vertex);
+    auto point = BRep_Tool::Pnt(vertex);
+    double u, v;
+    ElSLib::Parameters(myPlane, point, u, v);
+
+    // Fast outer UV AABB rejection
+    if (u < myOuterUV.uMin - tol || u > myOuterUV.uMax + tol
+        || v < myOuterUV.vMin - tol || v > myOuterUV.vMax + tol) {
+        return HitTest::HitNone;
+    }
+
+    std::vector<size_t> nearHoles;
+    bool nearHoleChecked = false;
     if (!myFaceBound.IsNull()) {
         if (myTopoFaceBound.findShape(vertex) > 0) {
             return HitTest::HitNone;
         }
-        for (const auto& info : myHoles) {
-            if (info.wire.findShape(vertex)) {
-                return HitTest::Hit;
+        if (!myHoles.empty()) {
+            nearHoleChecked = true;
+            if (pointNearAnyHole(u, v, tol, nearHoles)) {
+                for (size_t hIdx : nearHoles) {
+                    if (hIdx < myHoles.size() && myHoles[hIdx].wire.findShape(vertex)) {
+                        return HitTest::Hit;
+                    }
+                }
             }
         }
     }
@@ -218,10 +516,6 @@ FaceMakerBullseye::FaceDriller::HitTest FaceMakerBullseye::FaceDriller::hitTest(
         return HitTest::HitNone;
     }
 
-    double tol = BRep_Tool::Tolerance(vertex);
-    auto point = BRep_Tool::Pnt(vertex);
-    double u, v;
-    GeomAPI_ProjectPointOnSurf(point, myHPlane).LowerDistanceParameters(u, v);
     const char* err = "FaceMakerBullseye::FaceDriller::hitTest: result unknown";
     auto hit = HitTest::HitNone;
     if (!myFaceBound.IsNull()) {
@@ -235,6 +529,15 @@ FaceMakerBullseye::FaceDriller::HitTest FaceMakerBullseye::FaceDriller::hitTest(
                 break;
             default:
                 throw Base::ValueError(err);
+        }
+        // Point is strictly inside the outer boundary. If it lies outside every hole's UV
+        // bounding box, it cannot fall inside or on any hole, so the face classification is
+        // guaranteed TopAbs_IN without running O(H) BRepClass_FaceClassifier over all holes.
+        if (!nearHoleChecked) {
+            pointNearAnyHole(u, v, tol, nearHoles);
+        }
+        if (nearHoles.empty()) {
+            return HitTest::Hit;
         }
     }
     BRepClass_FaceClassifier cl(myFace, gp_Pnt2d(u, v), tol);
@@ -279,6 +582,10 @@ void FaceMakerBullseye::FaceDriller::addHole(TopoDS_Wire w)
         copyFaceBound(this->myFaceBound, this->myTopoFaceBound, this->myTopoFace);
     }
 
+    Bnd_Box hBox;
+    BRepBndLib::AddOptimal(w, hBox, Standard_False);
+    registerHoleUVBox(projectBoxToPlaneUV(myPlane, hBox));
+
     BRep_Builder builder;
     builder.Add(this->myFace, w);
 }
@@ -295,15 +602,50 @@ void FaceMakerBullseye::FaceDriller::addHole(const WireInfo& wireInfo, std::vect
     }
     myJoiner->addShape(wireInfo.wire);
 
+    const UVBox wUV = projectBoxToPlaneUV(myPlane, wireInfo.bound);
     bool intersected = false;
-    for (const auto& info : myHoles) {
-        if (!info.bound.IsOut(wireInfo.bound) || !wireInfo.bound.IsOut(info.bound)) {
-            intersected = true;
-            break;
+    if (myHoleGrid.empty()) {
+        for (const auto& info : myHoles) {
+            if (!info.bound.IsOut(wireInfo.bound) || !wireInfo.bound.IsOut(info.bound)) {
+                intersected = true;
+                break;
+            }
+        }
+    }
+    else {
+        const double pad = Precision::Confusion();
+        const int u0 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((wUV.uMin - pad - myOuterUV.uMin) / myHoleCellU)))
+        );
+        const int u1 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((wUV.uMax + pad - myOuterUV.uMin) / myHoleCellU)))
+        );
+        const int v0 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((wUV.vMin - pad - myOuterUV.vMin) / myHoleCellV)))
+        );
+        const int v1 = std::max(
+            0,
+            std::min(HoleGridN - 1, static_cast<int>(std::floor((wUV.vMax + pad - myOuterUV.vMin) / myHoleCellV)))
+        );
+        for (int cv = v0; cv <= v1 && !intersected; ++cv) {
+            for (int cu = u0; cu <= u1 && !intersected; ++cu) {
+                for (size_t hIdx : myHoleGrid[static_cast<size_t>(cv) * HoleGridN + cu]) {
+                    if (hIdx < myHoles.size()
+                        && (!myHoles[hIdx].bound.IsOut(wireInfo.bound)
+                            || !wireInfo.bound.IsOut(myHoles[hIdx].bound))) {
+                        intersected = true;
+                        break;
+                    }
+                }
+            }
         }
     }
 
     myHoles.push_back(wireInfo);
+    registerHoleUVBox(wUV);
     TopoShape wire = wireInfo.wire;
 
     if (intersected) {
@@ -322,6 +664,11 @@ void FaceMakerBullseye::FaceDriller::addHole(const WireInfo& wireInfo, std::vect
             }
             copyFaceBound(this->myFace, this->myTopoFace, this->myTopoFaceBound);
             wire = hole;
+            for (const auto& mw : wire.getSubShapes(TopAbs_WIRE)) {
+                Bnd_Box mBox;
+                BRepBndLib::AddOptimal(mw, mBox, Standard_False);
+                registerHoleUVBox(projectBoxToPlaneUV(myPlane, mBox));
+            }
         }
     }
 
