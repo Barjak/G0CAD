@@ -78,6 +78,11 @@ def shapeBoundBox(obj):
         return bb
 
     if hasattr(obj, "Shape"):
+        try:
+            if not obj.Shape.isNull():
+                return obj.Shape.optimalBoundingBox(False, False)
+        except Exception:
+            pass
         return obj.Shape.BoundBox
     if obj and "App::Part" == obj.TypeId:
         bounds = [shapeBoundBox(o) for o in obj.Group]
