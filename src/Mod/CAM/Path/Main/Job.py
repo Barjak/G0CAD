@@ -894,16 +894,90 @@ class ObjectJob:
         for n in self.propertyEnumerations():
             setattr(obj, n[0], n[1])
 
-        # Re-apply view defaults for older documents that may be missing them.
-        # These are safe to always apply since they restore intended CAM visual behaviour
-        # (stock non-selectable/transparent/dotted, model clones hidden with correct style).
+        # Re-apply view defaults and attach missing GUI ViewProviders for documents
+        # created headlessly via FreeCADCmd so the sidebar tree nests Operations, Model,
+        # Stock, SetupSheet, Tools, and Workplanes properly under the Job.
         if FreeCAD.GuiUp:
+            if getattr(obj, "ViewObject", None) is not None and isinstance(
+                getattr(obj.ViewObject, "Proxy", None), (type(None), int)
+            ):
+                try:
+                    import Path.Main.Gui.Job as PathJobGui
+
+                    was_vis = bool(getattr(obj.ViewObject, "Visibility", True))
+                    if not obj.ViewObject.hasExtension("Gui::ViewProviderGroupExtensionPython"):
+                        obj.ViewObject.addExtension("Gui::ViewProviderGroupExtensionPython")
+                    vp = PathJobGui.ViewProvider(obj.ViewObject)
+                    vp.deleteOnReject = False
+                    obj.ViewObject.Proxy = vp
+                    obj.ViewObject.Visibility = was_vis
+                except Exception as exc:
+                    Path.Log.warning(f"Could not attach Job ViewProvider for {obj.Label}: {exc}")
+
+            if getattr(obj, "Operations", None) and getattr(obj.Operations, "Group", None):
+                try:
+                    import importlib
+                    import Path.Op.Gui.Base as PathOpGui
+
+                    for op in obj.Operations.Group:
+                        vo_op = getattr(op, "ViewObject", None)
+                        if vo_op is not None and isinstance(
+                            getattr(vo_op, "Proxy", None), (type(None), int)
+                        ):
+                            mod_name = type(getattr(op, "Proxy", None)).__module__
+                            if mod_name.startswith("Path.Op."):
+                                try:
+                                    gui_mod = importlib.import_module(
+                                        "Path.Op.Gui." + mod_name[len("Path.Op.") :]
+                                    )
+                                    res = getattr(getattr(gui_mod, "Command", None), "res", None)
+                                    if res is not None:
+                                        op_vis = bool(getattr(vo_op, "Visibility", True))
+                                        ovp = PathOpGui.ViewProvider(vo_op, res)
+                                        ovp.deleteOnReject = False
+                                        vo_op.Proxy = ovp
+                                        vo_op.Visibility = op_vis
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+
+            if (
+                getattr(obj, "SetupSheet", None)
+                and getattr(obj.SetupSheet, "ViewObject", None) is not None
+                and isinstance(
+                    getattr(obj.SetupSheet.ViewObject, "Proxy", None), (type(None), int)
+                )
+            ):
+                try:
+                    import importlib
+                    import Path.Base.Gui.IconViewProvider as PathIconViewProvider
+
+                    importlib.import_module("Path.Base.Gui.SetupSheet")
+                    PathIconViewProvider.Attach(obj.SetupSheet.ViewObject, "SetupSheet")
+                except Exception:
+                    pass
+
             if getattr(obj, "Stock", None) and obj.Stock.ViewObject:
+                if isinstance(getattr(obj.Stock.ViewObject, "Proxy", None), (type(None), int)):
+                    try:
+                        import Path.Base.Gui.IconViewProvider as PathIconViewProvider
+
+                        PathIconViewProvider.ViewProvider(obj.Stock.ViewObject, "Stock")
+                    except Exception:
+                        pass
                 PathStock.ApplyStockViewDefaults(obj.Stock)
 
             if getattr(obj, "Model", None) and getattr(obj.Model, "Group", None):
                 for base in obj.Model.Group:
                     if isResourceClone(obj, base, "Model") and base.ViewObject:
+                        if isinstance(getattr(base.ViewObject, "Proxy", None), (type(None), int)):
+                            try:
+                                import Path.Base.Gui.IconViewProvider as PathIconViewProvider
+
+                                PathIconViewProvider.Attach(base.ViewObject, "BaseGeometry")
+                            except Exception:
+                                pass
                         # base.ViewObject.Visibility = False
                         base.ViewObject.DisplayMode = "Flat Lines"
                         # base.ViewObject.ShapeColor = (0.447, 0.475, 0.502)

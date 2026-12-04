@@ -718,6 +718,29 @@ class ObjectOp:
         if notice:
             Path.Log.warning(f"{obj.Label}: {notice}")
 
+        # Attach GUI ViewProvider when opening a headlessly-created CAM op in GUI
+        if (
+            FreeCAD.GuiUp
+            and getattr(obj, "ViewObject", None) is not None
+            and isinstance(getattr(obj.ViewObject, "Proxy", None), (type(None), int))
+        ):
+            try:
+                import importlib
+                import Path.Op.Gui.Base as PathOpGui
+
+                mod_name = type(self).__module__
+                if mod_name.startswith("Path.Op."):
+                    gui_mod_name = "Path.Op.Gui." + mod_name[len("Path.Op.") :]
+                    gui_mod = importlib.import_module(gui_mod_name)
+                    cmd = getattr(gui_mod, "Command", None)
+                    res = getattr(cmd, "res", None)
+                    if res is not None:
+                        vp = PathOpGui.ViewProvider(obj.ViewObject, res)
+                        vp.deleteOnReject = False
+                        obj.ViewObject.Proxy = vp
+            except Exception:
+                pass
+
     def dumps(self):
         """__getstat__(self) ... called when receiver is saved.
         Can safely be overwritten by subclasses."""

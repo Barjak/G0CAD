@@ -319,6 +319,22 @@ class ToolController:
                 ),
             )
 
+        if (
+            FreeCAD.GuiUp
+            and getattr(obj, "ViewObject", None) is not None
+            and isinstance(getattr(obj.ViewObject, "Proxy", None), (type(None), int))
+        ):
+            try:
+                from Path.Tool.Gui.Controller import ViewProvider as TCViewProvider
+
+                TCViewProvider(obj.ViewObject)
+                if getattr(obj, "Tool", None) and getattr(obj.Tool, "ViewObject", None):
+                    obj.Tool.ViewObject.Visibility = False
+            except Exception as exc:
+                Path.Log.warning(
+                    f"Could not attach ToolController ViewProvider for {obj.Label}: {exc}"
+                )
+
         if needsRecompute:
             obj.recompute()
 
