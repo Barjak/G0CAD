@@ -1,113 +1,85 @@
-<a href="https://freecad.org"><img src="/src/Gui/Icons/freecad.svg" height="100px" width="100px"></a>
+<div align="center">
 
-### Your own 3D Parametric Modeler
+<img src=".github/images/g0cad-header.png" alt="G0CAD" width="640"/>
 
-[Website](https://www.freecad.org) •
-[Documentation](https://freecad.org/docs/) •
-[Forum](https://forum.freecad.org/) •
-[Bug tracker](https://github.com/FreeCAD/FreeCAD/issues) •
-[Git repository](https://github.com/FreeCAD/FreeCAD) •
-[Blog](https://www.freecad.org/news/)
+### Open Source CAD/CAM that make line go up
 
+*FreeCAD, without the waiting.*
 
-[![Release](https://img.shields.io/github/release/freecad/freecad.svg)](https://github.com/freecad/freecad/releases/latest) [![Crowdin](https://d322cqt584bo4o.cloudfront.net/freecad/localized.svg)](https://crowdin.com/project/freecad)
+[![License: LGPL-2.1](https://img.shields.io/badge/License-LGPL--2.1--or--later-blue.svg)](LICENSE)
+[![File Format](https://img.shields.io/badge/.FCStd-100%25%20Compatible-brightgreen.svg)](#compatibility-and-credits)
+[![OCCT](https://img.shields.io/badge/OCCT-7.6%20to%208.0-orange.svg)](#building)
+[![Qt](https://img.shields.io/badge/Qt-6-41CD52.svg)](#building)
 
-<img src="/.github/images/partdesign.jpg" width="800"/>
-
-Overview
---------
-
-* **Freedom to build what you want**  FreeCAD is an open-source parametric 3D
-modeler for designing real-life objects of any size. Parametric modeling lets
-you modify a design by changing parameters in its model history.
-
-* **Create 3D from 2D and back** FreeCAD lets you sketch geometry-constrained
-2D shapes and use them as a base to build other objects. It also provides tools
-to adjust dimensions and create high-quality production drawings from 3D models.
-
-* **Designed for your needs** FreeCAD is designed to fit a wide range of uses
-including product design, mechanical engineering and architecture,
-whether you are a hobbyist, programmer, experienced CAD user, student or teacher.
-
-* **Cross platform** FreeCAD runs on Windows, macOS and Linux operating systems.
-
-* **Underlying technology**
-    * **OpenCASCADE** A powerful geometry kernel, the most important component of FreeCAD
-    * **Coin3D library** Open Inventor-compliant 3D scene representation model
-    * **Python** FreeCAD offers a broad Python API
-    * **Qt** Graphical user interface built with Qt
-
-
-Installing
-----------
-
-Precompiled packages for stable releases are available for Windows, macOS and Linux on the
-[latest releases page](https://github.com/FreeCAD/FreeCAD/releases/latest).
-
-On most Linux distributions, FreeCAD is also directly installable from the 
-software center application.
-
-For weekly development releases visit the [releases page](https://github.com/FreeCAD/FreeCAD/releases/).
-
-Compiling
----------
-
-See the [Developers Handbook – Building FreeCAD](https://www.freecad.org/dev/setup/build/)
-for build instructions.
-
-
-Reporting Issues
----------
-
-To report an issue please:
-
-- Consider posting to the [Forum](https://forum.freecad.org), [Discord](https://discord.com/invite/w2cTKGzccC) channel, or [Reddit](https://www.reddit.com/r/FreeCAD) to verify the issue.
-- Search the existing [issues](https://github.com/FreeCAD/FreeCAD/issues) for potential duplicates.
-- Use the latest [development version](https://freecad.org/download/unstable/) of FreeCAD; 
-- Post version info from `Help > About FreeCAD > Copy to clipboard`.
-- Restart FreeCAD in safe mode `Help > Restart in safe mode` and try to reproduce the issue again. If the issue is resolved it can be fixed by deleting the FreeCAD config files.
-- Start recording a macro `Macro > Macro recording...` and repeat all steps. Stop recording after the issue occurs and upload the saved macro or copy the macro code in the issue.
-- Post a Step-By-Step explanation on how to recreate the issue.
-- Upload an example file (FCStd as ZIP file) to demonstrate the problem. 
-
-For more details see:
-
-- [Reporting Issues and Requesting Features](https://github.com/FreeCAD/FreeCAD/issues/new/choose)
-- [Contributing](https://github.com/FreeCAD/FreeCAD/blob/main/CONTRIBUTING.md)
-- [Help Forum](https://forum.freecad.org/viewforum.php?f=3)
-
-Contributing Code
------------------
-
-Read the [contribution process](CONTRIBUTING.md) and the
-[contributor guidelines](contrib/guidelines/README.md) for practical advice on architecture,
-code reuse, implementation, UI design, testing, and review. The guides link to relevant
-sections of the [Developers Handbook](https://www.freecad.org/dev) and FEPs.
-
-> [!NOTE]
-The [FPA](https://fpa.freecad.org) offers developers the opportunity
-to apply for a grant to work on projects of their choosing. Check
-[jobs and funding](https://fpa.freecad.org/programs/job-offers) to know more.
-
-
-Usage & Getting Help
---------------------
-
-The FreeCAD wiki contains documentation on general usage and Python scripting.
-View these pages for more information:
-
-- [Getting started](https://wiki.freecad.org/Getting_started)
-- [Features list](https://wiki.freecad.org/Feature_list)
-- [Frequent questions](https://wiki.freecad.org/FAQ/en)
-- [Workbenches](https://wiki.freecad.org/Workbenches)
-- [Scripting](https://wiki.freecad.org/Power_users_hub)
-- [Developers Handbook](https://www.freecad.org/dev)
-
-The [FreeCAD forum](https://forum.freecad.org) is a great place
-to find help and solve specific problems when learning to use FreeCAD.
+</div>
 
 ---
 
-<p>This project receives generous infrastructure support from
-  <a href="https://www.kipro-pcb.com/">KiCad Services Corp.</a>
-</p>
+FreeCAD is largely unusable for CAM at scale. G0CAD fixes that.
+
+- **~15-90x** faster toolpath generation
+- **~2-3x** faster machine cycle time (`v0.2`)
+- **2.5D and 3-axis** (non-undercut) CNC focus
+- **100%** `.FCStd`-compatible with upstream FreeCAD
+
+## Toolpath Speed (`v0.1.0`, now)
+
+Use better algorithms and data structures. That's literally it.
+
+- Adaptive rest-machining region: **52 min -> 9 min**
+- 922k-command path thickening: **>30 min (hung) -> 92 s**
+- 4-op 3D carving regen (with [g0pencamlib](https://github.com/Barjak/g0pencamlib)): **23 min -> 30 s** (bit-identical)
+- Faster Sketcher, Part, Mesh, and viewport rendering
+
+## Machine Time (`v0.2.0`, next)
+
+Untangling from private shop configs now:
+
+- First-class machine, cutter, collet, and fixture collision + force/deflection physics
+- Chronological heightfield stock tracking & hard air-cut removal
+- Rounded retracts, biarc fitting, strict Climb
+- Headless `.ngc` Pre-Flight Verifier + 3D violation overlay + setup sheets
+- 9 new 2.5D / 3-axis ops (`SpiralRough`, `FlatSlopeFinish`, `DraftedProfile`, `ConstantScallopContour`, `CornerRestFinish`, `TaperedTerrace`, `VerticalWallProfile`, `HoldDownCounterbore`, `EngraveStrokes`)
+
+## Roadmap
+
+- `v0.1.0` (now): complexity fixes, UI/viewport speedups, `cam_accel`, [g0pencamlib](https://github.com/Barjak/g0pencamlib)
+- `v0.2.0` (next): decoupled heightfield CAM engine, 9 ops, Pre-Flight Verifier
+- Later: parametric modeling that isn't hieroglyphics?
+
+## Building
+
+Linux (GCC / Clang) and macOS (AppleClang 17+), Qt 6, OCCT 7.6 to 8.0:
+
+```bash
+git clone --recurse-submodules https://github.com/Barjak/G0CAD.git
+cmake -S G0CAD -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFREECAD_QT_VERSION=6 \
+  -DBUILD_GUI=ON -DBUILD_CAM=ON -DBUILD_TEST=ON
+cmake --build build -j4
+```
+
+`Surface` & `Waterline` speedup: [g0pencamlib](https://github.com/Barjak/g0pencamlib)
+
+## Speedup Table
+
+| What | Complexity |
+|---|---|
+| `ElementMap` save | $O(k^D) \to O(V + E)$ |
+| `Document` topo sort | $O(V^2) \to O(V + E)$ |
+| `Sketcher` solver | $O(N^3) \to O(\text{nnz})$ |
+| `Part` wire stitching | $O(E^3) \to O(E)$ |
+| `Part` FaceMakers | $O(W^2) \to O(W \log W)$ |
+| `Mesh` borders | $O(E^2) \to O(E)$ |
+| `MeshPart` & surface PIP | $O(S \cdot E) \to O(S \cdot K_y)$ |
+| `CAM` Adaptive | $O(K^3 V) \to O(K \log K \cdot V)$ |
+| `CAM` libarea / offsets | $O(N^2) \to O(N \log N)$ |
+| `CAM` TSP solver | $O(N^4) \to O(N \log N)$ |
+| `CAM` Surface & Waterline | $\text{Minutes} \to \text{Seconds}$ |
+| `CAM` Pocket / Vcarve / Geom | $O(N^3) \to O(N \log N)$ |
+| Viewport & G-code inspector | $O(N^2) \to O(N)$ |
+
+## Compatibility and Credits
+
+100% `.FCStd`-compatible. LGPL-2.1-or-later, forked from [FreeCAD](https://github.com/FreeCAD/FreeCAD). Every `v0.1.0` commit is clean and bisect-safe; upstream is welcome to cherry-pick any of it.
