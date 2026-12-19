@@ -220,7 +220,10 @@ class PathGeometryGenerator:
                 for e in w.Edges:
                     if type(e.Curve) is not Part.Line:
                         return None
-                polys.append(numpy.array([(v.X, v.Y) for v in w.OrderedVertexes]))
+                verts = w.OrderedVertexes
+                if len(verts) < 3:
+                    return None
+                polys.append(numpy.array([(v.X, v.Y) for v in verts]))
         if not polys:
             return None
         lines = numpy.array(

@@ -1018,6 +1018,7 @@ def ExecuteModelAware(op, obj):
                 pending = set(futures)
                 while pending:
                     done, pending = concurrent.futures.wait(pending, timeout=0.1)
+                    stopRequested(obj)
                     drainProgress()
                     for f in done:
                         regionOps[futures[f]]["toolpaths"] = f.result()

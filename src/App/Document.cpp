@@ -1967,6 +1967,15 @@ bool Document::save()
 bool Document::saveToFile(const char* filename) const
 {
     signalStartSave(*this, filename);
+    struct FinishSaveGuard
+    {
+        const Document& doc;
+        const char* fn;
+        ~FinishSaveGuard()
+        {
+            doc.signalFinishSave(doc, fn);
+        }
+    } finishSaveGuard {*this, filename};
 
     auto hGrp = GetApplication().GetParameterGroupByPath(
         "User parameter:BaseApp/Preferences/Document");
@@ -2099,8 +2108,6 @@ bool Document::saveToFile(const char* filename) const
         backupPolicy.setNumberOfFiles(count_bak);
         backupPolicy.apply(fn, nativePath);
     }
-
-    signalFinishSave(*this, filename);
 
     return true;
 }

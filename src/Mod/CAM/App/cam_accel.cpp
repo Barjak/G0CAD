@@ -410,7 +410,7 @@ py::array_t<int64_t> simplify3d(py::array_t<double, py::array::c_style | py::arr
                 maxIndex = i;
             }
         }
-        if (maxDistance > tolerance) {
+        if (maxDistance > tolerance && maxIndex > start) {
             stack.emplace_back(maxIndex, end);
             stack.emplace_back(start, maxIndex);
         }

@@ -51,12 +51,11 @@ namespace adaptive_trace
 {
 inline bool enabled()
 {
-    static int e = -1;
-    if (e < 0) {
+    static const bool e = [] {
         const char* v = std::getenv("ADAPTIVE_TRACE");
-        e = (v && *v && *v != '0') ? 1 : 0;
-    }
-    return e == 1;
+        return v && *v && *v != '0';
+    }();
+    return e;
 }
 inline double cpu()
 {
@@ -65,23 +64,21 @@ inline double cpu()
 // ADAPTIVE_NO_WINDOW=1 disables the windowed cleared-area queries (reference behaviour for A/B tests)
 inline bool useWindow()
 {
-    static int e = -1;
-    if (e < 0) {
+    static const bool e = [] {
         const char* v = std::getenv("ADAPTIVE_NO_WINDOW");
-        e = (v && *v && *v != '0') ? 0 : 1;
-    }
-    return e == 1;
+        return !(v && *v && *v != '0');
+    }();
+    return e;
 }
 // ADAPTIVE_DETERMINISTIC=1 disables the CPU-time limit in ResolveLinkPath so that two runs
 // follow exactly the same logic regardless of machine speed (used to prove output equality)
 inline bool deterministic()
 {
-    static int e = -1;
-    if (e < 0) {
+    static const bool e = [] {
         const char* v = std::getenv("ADAPTIVE_DETERMINISTIC");
-        e = (v && *v && *v != '0') ? 1 : 0;
-    }
-    return e == 1;
+        return v && *v && *v != '0';
+    }();
+    return e;
 }
 inline void addAtomic(std::atomic<double>& target, double delta)
 {
@@ -97,23 +94,21 @@ inline std::atomic<double> erosionTime {0};
 // ADAPTIVE_EXACT_PROBES=1: link-search probes use the full Clipper boolean (reference)
 inline bool exactProbes()
 {
-    static int e = -1;
-    if (e < 0) {
+    static const bool e = [] {
         const char* v = std::getenv("ADAPTIVE_EXACT_PROBES");
-        e = (v && *v && *v != '0') ? 1 : 0;
-    }
-    return e == 1;
+        return v && *v && *v != '0';
+    }();
+    return e;
 }
 // Debug override of the link-search work budget: ADAPTIVE_PROBE_BUDGET=N (N >= 0). The
 // regular interface is the Adaptive2d::linkSearchBudget member, set from the operation's
 // LinkSearchBudget property. Returns -1 when the variable is not set.
 inline long probeBudgetOverride()
 {
-    static long b = -2;
-    if (b == -2) {
+    static const long b = [] {
         const char* v = std::getenv("ADAPTIVE_PROBE_BUDGET");
-        b = v ? std::max(0L, atol(v)) : -1;
-    }
+        return v ? std::max(0L, atol(v)) : -1L;
+    }();
     return b;
 }
 
@@ -137,25 +132,16 @@ struct EngageStats
     }
 };
 
-//! ADAPTIVE_DUMP_CLEARED=<path>: append each region's final cleared polygon, so two runs
-//! can be compared by symmetric-difference area offline.
-inline const char* dumpClearedPath()
-{
-    static const char* v = std::getenv("ADAPTIVE_DUMP_CLEARED");
-    return (v && *v) ? v : nullptr;
-}
-
 // ADAPTIVE_ENGAGE=global restores the whole-polygon engage search (reference behaviour);
 // the default "local" windows the two cleared-area offsets to a box around the previous
 // position and grows it until the answer is provably the same as the global one.
 inline bool localEngage()
 {
-    static int e = -1;
-    if (e < 0) {
+    static const bool e = [] {
         const char* v = std::getenv("ADAPTIVE_ENGAGE");
-        e = (v && std::strcmp(v, "global") == 0) ? 0 : 1;
-    }
-    return e == 1;
+        return !(v && std::strcmp(v, "global") == 0);
+    }();
+    return e;
 }
 
 // ADAPTIVE_ENGAGE_R0=<n> / ADAPTIVE_ENGAGE_RMAX=<n>: smallest and largest half-extent of
@@ -163,30 +149,27 @@ inline bool localEngage()
 // ADAPTIVE_ENGAGE_ADAPT=0 freezes the box at R0 (reference for A/B).
 inline long engageR0()
 {
-    static long n = -1;
-    if (n < 0) {
+    static const long n = [] {
         const char* v = std::getenv("ADAPTIVE_ENGAGE_R0");
-        n = v ? std::max(1L, atol(v)) : 16;
-    }
+        return v ? std::max(1L, atol(v)) : 16L;
+    }();
     return n;
 }
 inline long engageRMax()
 {
-    static long n = -1;
-    if (n < 0) {
+    static const long n = [] {
         const char* v = std::getenv("ADAPTIVE_ENGAGE_RMAX");
-        n = v ? std::max(1L, atol(v)) : 128;
-    }
-    return std::max(n, engageR0());
+        return std::max(v ? std::max(1L, atol(v)) : 128L, engageR0());
+    }();
+    return n;
 }
 inline bool engageAdapt()
 {
-    static int e = -1;
-    if (e < 0) {
+    static const bool e = [] {
         const char* v = std::getenv("ADAPTIVE_ENGAGE_ADAPT");
-        e = (v && *v == '0') ? 0 : 1;
-    }
-    return e == 1;
+        return !(v && *v == '0');
+    }();
+    return e;
 }
 
 inline std::atomic<long> egCalls {0};
@@ -4187,12 +4170,14 @@ bool Adaptive2d::ResolveLinkPathScan(
 
     clock_t time_out = clock() + time_limit;
 
+    long localWork = 0;
+
     while (!queue.empty()) {
         if (stopProcessing) {
             return false;
         }
-        const long workNow = ++adaptive_trace::workUnits;
-        if ((budget > 0 && workNow - resolveTrace.work0 > budget)
+        ++adaptive_trace::workUnits;
+        if ((budget > 0 && ++localWork > budget)
             || (!adaptive_trace::deterministic() && clock() > time_out)) {
             cout << "Unable to resolve tool down linking path (limit reached)." << endl;
             return false;
@@ -4270,8 +4255,8 @@ bool Adaptive2d::ResolveLinkPathScan(
                     return false;
                 }
                 adaptive_trace::scanIters++;
-                const long wNow = ++adaptive_trace::workUnits;
-                if (budget > 0 && wNow - resolveTrace.work0 > budget) {
+                ++adaptive_trace::workUnits;
+                if (budget > 0 && ++localWork > budget) {
                     cout << "Unable to resolve tool down linking path (limit reached)." << endl;
                     return false;
                 }
@@ -6531,18 +6516,6 @@ void Adaptive2d::ProcessPolyNode(
                           << " min=" << (e.n ? e.mn : 0.0) << " max=" << e.mx
                           << " overCut=" << over_cut_count << std::setprecision(2)
             );
-            if (const char* dp = adaptive_trace::dumpClearedPath()) {
-                std::ofstream f(dp, std::ios::app);
-                f << "REGION " << current_region << " scale " << std::setprecision(17)
-                  << scaleFactor << "\n";
-                for (const auto& cp : cleared.GetCleared()) {
-                    f << "P " << cp.size() << "\n";
-                    for (const auto& pt : cp) {
-                        f << pt.x << " " << pt.y << "\n";
-                    }
-                }
-                f << "END\n";
-            }
         }
     }
 
