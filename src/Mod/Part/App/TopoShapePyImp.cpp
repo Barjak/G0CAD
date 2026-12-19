@@ -22,7 +22,9 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <boost/regex.hpp>
 
@@ -752,8 +754,15 @@ static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* arg
         getPyShapes(pcObj, shapes);
         TopoShape result;
         {
-            // the boolean touches no Python object: let other Python threads run meanwhile
-            Base::PyGILStateRelease unlock;
+            // Only release the GIL when App::StringHasher (which is unlocked) will not be mutated.
+            const bool canUnlock = (elementMapPolicy == ElementMapPolicy::Drop)
+                || std::all_of(shapes.begin(), shapes.end(), [](const TopoShape& s) {
+                       return !s.Hasher;
+                   });
+            std::optional<Base::PyGILStateRelease> unlock;
+            if (canUnlock) {
+                unlock.emplace();
+            }
             result = TopoShape().makeElementBoolean(op, shapes, 0, tol, elementMapPolicy);
         }
         return Py::new_reference_to(shape2pyshape(result));
@@ -775,7 +784,13 @@ static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* arg
         getPyShapes(pcObj, shapes);
         TopoShape result;
         {
-            Base::PyGILStateRelease unlock;
+            const bool canUnlock = std::all_of(shapes.begin(), shapes.end(), [](const TopoShape& s) {
+                return !s.Hasher;
+            });
+            std::optional<Base::PyGILStateRelease> unlock;
+            if (canUnlock) {
+                unlock.emplace();
+            }
             result = TopoShape().makeElementBoolean(op, shapes, nullptr, tol);
         }
         return Py::new_reference_to(shape2pyshape(result));
