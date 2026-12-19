@@ -1326,7 +1326,17 @@ def _makeSTL(model, obj, ocl, model_type=None):
     verts = numpy.fromiter(itertools.chain.from_iterable(points), dtype=float, count=3 * len(points)).reshape(-1, 3)
     idx = numpy.fromiter(itertools.chain.from_iterable(facets), dtype=numpy.int64, count=3 * len(facets)).reshape(-1, 3)
     stl = ocl.STLSurf()
-    stl.addTriangles(verts[idx])
+    if hasattr(stl, "addTriangles"):
+        stl.addTriangles(verts[idx])
+    else:
+        for tri in verts[idx]:
+            stl.addTriangle(
+                ocl.Triangle(
+                    ocl.Point(float(tri[0, 0]), float(tri[0, 1]), float(tri[0, 2])),
+                    ocl.Point(float(tri[1, 0]), float(tri[1, 1]), float(tri[1, 2])),
+                    ocl.Point(float(tri[2, 0]), float(tri[2, 1]), float(tri[2, 2])),
+                )
+            )
     return stl
 
 

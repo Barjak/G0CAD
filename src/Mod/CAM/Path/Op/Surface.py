@@ -1233,6 +1233,32 @@ class ObjectSurface(PathOp.ObjectOp):
 
         return offsetLists
 
+    @staticmethod
+    def _runOclSpans(pdc, spans):
+        """Run OCL drop-cutter over a list of ocl.Line/ocl.Arc spans.
+        Uses the single-run batched array API when available, falling back to
+        standard upstream opencamlib per-span getCLPoints()."""
+        if not spans:
+            return numpy.empty((0, 3), dtype=float), [0]
+        if hasattr(pdc, "getCLPointsArray") and hasattr(pdc, "getSpanOffsets"):
+            path = ocl.Path()
+            for sp in spans:
+                path.append(sp)
+            pdc.setPath(path)
+            pdc.run()
+            return pdc.getCLPointsArray(), pdc.getSpanOffsets().tolist()
+        all_pts = []
+        offsets = [0]
+        for sp in spans:
+            path = ocl.Path()
+            path.append(sp)
+            pdc.setPath(path)
+            pdc.run()
+            pts = pdc.getCLPoints()
+            all_pts.extend((p.x, p.y, p.z) for p in pts)
+            offsets.append(len(all_pts))
+        return numpy.array(all_pts, dtype=float).reshape(-1, 3), offsets
+
     def _planarPerformOclScan(self, obj, pdc, pathGeom, offsetPoints=False):
         """_planarPerformOclScan(obj, pdc, pathGeom, offsetPoints=False)...
         Switching function for calling the appropriate path-geometry to OCL points conversion function
@@ -1242,23 +1268,13 @@ class ObjectSurface(PathOp.ObjectOp):
 
         if offsetPoints or obj.CutPattern == "Offset":
             PNTSET = PathSurfaceSupport.pathGeomToOffsetPointSet(obj, pathGeom)
-            # Batch all offset segments across all stepovers into a single OCL drop-cutter run
-            path = ocl.Path()
-            has_spans = False
-            for D in PNTSET:
-                for I in D:
-                    if I != "BRK":
-                        A, B = I
-                        path.append(ocl.Line(ocl.Point(A[0], A[1], 0), ocl.Point(B[0], B[1], 0)))
-                        has_spans = True
-            if has_spans:
-                pdc.setPath(path)
-                pdc.run()
-                CLP = pdc.getCLPointsArray()
-                offsets = pdc.getSpanOffsets().tolist()
-            else:
-                CLP = None
-                offsets = []
+            spans = [
+                ocl.Line(ocl.Point(I[0][0], I[0][1], 0), ocl.Point(I[1][0], I[1][1], 0))
+                for D in PNTSET
+                for I in D
+                if I != "BRK"
+            ]
+            CLP, offsets = self._runOclSpans(pdc, spans)
             span = 0
             for D in PNTSET:
                 stpOvr = []
@@ -1286,20 +1302,14 @@ class ObjectSurface(PathOp.ObjectOp):
             elif obj.CutPattern == "Spiral":
                 PNTSET = PathSurfaceSupport.pathGeomToSpiralPointSet(obj, pathGeom)
 
-            # One drop-cutter run for every line of every step-over (one OpenMP region and one
-            # kd-tree pass instead of one short, badly balanced run per line). Each CL point is
-            # computed independently, so the result per line is the same as a run per line.
-            path = ocl.Path()
-            for STEP in PNTSET:
-                for LN in STEP:
-                    if LN != "BRK":
-                        # D format is ((p1, p2), (p3, p4))
-                        A, B = LN
-                        path.append(ocl.Line(ocl.Point(A[0], A[1], 0), ocl.Point(B[0], B[1], 0)))
-            pdc.setPath(path)
-            pdc.run()
-            CLP = pdc.getCLPointsArray()
-            offsets = pdc.getSpanOffsets().tolist()
+            # One drop-cutter run for every line of every step-over when batched OCL is available.
+            spans = [
+                ocl.Line(ocl.Point(LN[0][0], LN[0][1], 0), ocl.Point(LN[1][0], LN[1][1], 0))
+                for STEP in PNTSET
+                for LN in STEP
+                if LN != "BRK"
+            ]
+            CLP, offsets = self._runOclSpans(pdc, spans)
             span = 0
             for STEP in PNTSET:
                 for LN in STEP:
@@ -1317,31 +1327,18 @@ class ObjectSurface(PathOp.ObjectOp):
             # PNTSET = PathSurfaceSupport.pathGeomToCircularPointSet(obj, pathGeom, self.CutClimb, self.toolDiam, self.closedGap, self.gaps, self.tmpCOM)
             PNTSET = PathSurfaceSupport.pathGeomToCircularPointSet(self, obj, pathGeom)
 
-            # Batch all circular arcs across all stepovers into a single OCL drop-cutter run
-            path = ocl.Path()
-            has_arcs = False
-            for aTyp, dirFlg, ARCS in PNTSET:
-                cMode = dirFlg == 1
-                for Arc in ARCS:
-                    if Arc != "BRK":
-                        sp, ep, cp = Arc
-                        path.append(
-                            ocl.Arc(
-                                ocl.Point(sp[0], sp[1], 0),
-                                ocl.Point(ep[0], ep[1], 0),
-                                ocl.Point(cp[0], cp[1], 0),
-                                cMode,
-                            )
-                        )
-                        has_arcs = True
-            if has_arcs:
-                pdc.setPath(path)
-                pdc.run()
-                CLP = pdc.getCLPointsArray()
-                offsets = pdc.getSpanOffsets().tolist()
-            else:
-                CLP = None
-                offsets = []
+            spans = [
+                ocl.Arc(
+                    ocl.Point(Arc[0][0], Arc[0][1], 0),
+                    ocl.Point(Arc[1][0], Arc[1][1], 0),
+                    ocl.Point(Arc[2][0], Arc[2][1], 0),
+                    dirFlg == 1,
+                )
+                for aTyp, dirFlg, ARCS in PNTSET
+                for Arc in ARCS
+                if Arc != "BRK"
+            ]
+            CLP, offsets = self._runOclSpans(pdc, spans)
             span = 0
             for aTyp, dirFlg, ARCS in PNTSET:
                 stpOvr = []

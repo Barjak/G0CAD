@@ -1382,7 +1382,10 @@ class ObjectWaterline(PathOp.ObjectOp):
         pdc.run()  # run drop-cutter on the path
 
         # return the points as an (N, 3) float64 array
-        return pdc.getCLPointsArray()
+        if hasattr(pdc, "getCLPointsArray"):
+            return pdc.getCLPointsArray()
+        pts = pdc.getCLPoints()
+        return numpy.array([(p.x, p.y, p.z) for p in pts], dtype=float).reshape(-1, 3)
 
     def _waterlineAdaptiveScan(self, stl, smplInt, minSmplInt, zheights, depOfst):
         """Perform OCL Adaptive scan for waterline purpose."""
