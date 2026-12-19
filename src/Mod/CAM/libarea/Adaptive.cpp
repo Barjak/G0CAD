@@ -6152,8 +6152,8 @@ void Adaptive2d::ProcessPolyNode(
             }
 
             if (!itResult.failed) {  // cut is ok - record it
-                if (optimalCutAreaPD > 0 && stepScaled > 0) {
-                    engageStats.add(itResult.area / (double(stepScaled) * optimalCutAreaPD));
+                if (optimalCutAreaPD > 0 && nominalStep > 0) {
+                    engageStats.add(itResult.area / (double(nominalStep) * optimalCutAreaPD));
                 }
                 if (itResult.iterationAngle) {
                     angleHistory.push_back(*itResult.iterationAngle);
