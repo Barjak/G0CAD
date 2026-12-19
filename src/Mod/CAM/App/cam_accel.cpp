@@ -329,7 +329,9 @@ py::list extract_layers(py::array_t<double, py::array::c_style | py::array::forc
     std::vector<std::vector<std::vector<long>>> perLayer(nLayers);
     {
         py::gil_scoped_release release;
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
+#endif
         for (long i = 0; i < nLayers; ++i) {
             TopoMap TM(lenSL + 2, pntsPerLine + 2);
             createTopoMap(zp, lenSL, pntsPerLine, deps[i], TM);
